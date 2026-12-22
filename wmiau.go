@@ -37,6 +37,76 @@ import (
 	"golang.org/x/net/proxy"
 )
 
+// historySpecialMessage classifies non-text messages so they are retained in history.
+func historySpecialMessage(msg *waE2E.Message) (string, string) {
+	switch {
+	case msg.GetEventMessage() != nil:
+		name := msg.GetEventMessage().GetName()
+		if name == "" {
+			name = ":event:"
+		}
+		return "event", name
+	case msg.GetEventInviteMessage() != nil:
+		return "event_invite", msg.GetEventInviteMessage().GetEventTitle()
+	case msg.GetProductMessage() != nil:
+		return "product", msg.GetProductMessage().GetProduct().GetTitle()
+	case msg.GetInteractiveMessage() != nil:
+		body := msg.GetInteractiveMessage().GetBody().GetText()
+		if body == "" {
+			body = ":interactive:"
+		}
+		return "interactive", body
+	case msg.GetInteractiveResponseMessage() != nil:
+		return "interactive_response", msg.GetInteractiveResponseMessage().GetBody().GetText()
+	case msg.GetOrderMessage() != nil:
+		return "order", msg.GetOrderMessage().GetOrderTitle()
+	case msg.GetTemplateMessage() != nil:
+		body := templateMessageText(msg.GetTemplateMessage())
+		if body == "" {
+			body = ":template:"
+		}
+		return "template", body
+	case msg.GetListMessage() != nil:
+		body := msg.GetListMessage().GetDescription()
+		if body == "" {
+			body = msg.GetListMessage().GetTitle()
+		}
+		if body == "" {
+			body = ":list:"
+		}
+		return "list", body
+	case msg.GetButtonsMessage() != nil:
+		body := msg.GetButtonsMessage().GetContentText()
+		if body == "" {
+			body = ":buttons:"
+		}
+		return "buttons", body
+	case msg.GetTemplateButtonReplyMessage() != nil:
+		reply := msg.GetTemplateButtonReplyMessage()
+		if text := reply.GetSelectedDisplayText(); text != "" {
+			return "template_button_reply", text
+		}
+		return "template_button_reply", reply.GetSelectedID()
+	case msg.GetButtonsResponseMessage() != nil:
+		return "buttons_response", msg.GetButtonsResponseMessage().GetSelectedButtonID()
+	case msg.GetListResponseMessage() != nil:
+		return "list_response", msg.GetListResponseMessage().GetSingleSelectReply().GetSelectedRowID()
+	}
+	return "", ""
+}
+
+// templateMessageText returns the body text of a business template message,
+// whichever of its formats carries the content.
+func templateMessageText(tpl *waE2E.TemplateMessage) string {
+	if text := tpl.GetHydratedTemplate().GetHydratedContentText(); text != "" {
+		return text
+	}
+	if text := tpl.GetHydratedFourRowTemplate().GetHydratedContentText(); text != "" {
+		return text
+	}
+	return tpl.GetInteractiveMessageTemplate().GetBody().GetText()
+}
+
 // db field declaration as *sqlx.DB
 type MyClient struct {
 	WAClient       *whatsmeow.Client
@@ -50,6 +120,8 @@ type MyClient struct {
 	lastKeepAlive  atomic.Int64
 	health         *sessionHealth
 	regularLowSync atomic.Bool
+	// Repairs app state collections that fail to sync; nil in tests that build MyClient by hand.
+	appStateRecovery *appStateRecovery
 }
 
 // safeGo runs fn in a new goroutine with a defer recover so a panic inside
@@ -134,6 +206,21 @@ func deletePendingPasskey(userID string) {
 	pendingPasskeyMu.Unlock()
 }
 
+// deletePendingPasskeyForClient drops the user's pending passkey request if it
+// was received by client. A request can only be answered through the client
+// that received it, so once that client stops, the request is dead: keeping it
+// makes /session/passkey-status report a challenge that /session/passkey-response
+// then fails with "failed to get companion ref: websocket not connected".
+// A request from a newer client is left alone.
+func deletePendingPasskeyForClient(userID string, client *whatsmeow.Client) {
+	pendingPasskeyMu.Lock()
+	defer pendingPasskeyMu.Unlock()
+	if state, ok := pendingPasskeyRequests[userID]; ok && state.Client == client {
+		delete(pendingPasskeyRequests, userID)
+		log.Info().Str("userID", userID).Msg("Dropped pending passkey request of stopped client")
+	}
+}
+
 // peekPendingPasskey checks if there is a pending passkey request for this user
 // WITHOUT consuming it. Used by /session/qr, /session/passkey-status, and
 // /session/passkey-confirm.
@@ -162,7 +249,7 @@ func sendToGlobalWebHook(jsonData []byte, token string, userID string) {
 	}
 
 	if *globalWebhook != "" {
-		log.Info().Str("url", *globalWebhook).Msg("Calling global webhook")
+		log.Info().Msg("Calling global webhook")
 		// Add extra information for the global webhook
 		globalData := map[string]string{
 			"jsonData":     jsonDataStr,
@@ -190,6 +277,7 @@ func sendToUserWebHookWithHmac(webhookurl string, path string, jsonData []byte, 
 		"instanceName": instance_name,
 	}
 
+	// Pairing events can contain QR data and passkey codes. Log metadata only.
 	log.Debug().
 		Str("userID", userID).
 		Str("instanceName", instance_name).
@@ -197,17 +285,24 @@ func sendToUserWebHookWithHmac(webhookurl string, path string, jsonData []byte, 
 		Msg("Data being sent to webhook")
 
 	if webhookurl != "" {
-		log.Info().Str("url", webhookurl).Msg("Calling user webhook")
+		log.Info().Msg("Calling user webhook")
 
 		if path == "" {
-			safeGo("callHookWithHmac", func() { callHookWithHmac(webhookurl, data, userID, encryptedHmacKey) })
+			// Look the client up now: a LoggedOut signals the kill right after
+			// this returns, and the session's teardown deletes the client before
+			// the goroutine would read it.
+			client := clientManager.GetHTTPClient(userID)
+			safeGo("callHookWithHmac", func() { postHookWithHmac(client, webhookurl, data, userID, encryptedHmacKey) })
 		} else {
 			if err := callHookFileWithHmac(webhookurl, data, userID, path, encryptedHmacKey); err != nil {
 				log.Error().Err(err).Msg("Error calling hook file")
 			}
 		}
 	} else {
-		log.Warn().Str("userid", userID).Msg("No webhook set for user")
+		// Debug, not Warn: a session with no webhook configured is a supported
+		// setup (RabbitMQ-only, or polling), not a problem to report once per
+		// event.
+		log.Debug().Str("userid", userID).Msg("No webhook set for user")
 	}
 }
 
@@ -246,11 +341,28 @@ func getUserWebhookUrl(token string) string {
 	webhookurl := ""
 	myuserinfo, found := userinfocache.Get(token)
 	if !found {
-		log.Warn().Msg("Could not call webhook because the user token is unknown")
+		log.Warn().Msg("Could not call webhook as there is no user for this token")
 	} else {
 		webhookurl = myuserinfo.(Values).Get("Webhook")
 	}
 	return webhookurl
+}
+
+// pollVoteEvent builds the PollVote webhook event for a vote received in a
+// Message event. It carries the fields of the "pollVote" entry of the Message
+// event plus who voted and where.
+func pollVoteEvent(info *types.MessageInfo, pollVote map[string]interface{}) map[string]interface{} {
+	return map[string]interface{}{
+		"type":              "PollVote",
+		"pollCreationMsgID": pollVote["pollCreationMsgID"],
+		"chat":              info.Chat.String(),
+		"sender":            info.Sender.String(),
+		"isFromMe":          info.IsFromMe,
+		"timestamp":         info.Timestamp.Unix(),
+		"selectedOptions":   pollVote["selectedOptions"],
+		"selectedHashesB64": pollVote["selectedHashesB64"],
+		"event":             nil,
+	}
 }
 
 func sendEventWithWebHook(mycli *MyClient, postmap map[string]interface{}, path string) {
@@ -317,12 +429,21 @@ func sendEventWithWebHook(mycli *MyClient, postmap map[string]interface{}, path 
 	// Get global webhook if configured
 	safeGo("sendToGlobalWebHook", func() { sendToGlobalWebHook(jsonData, mycli.token, mycli.userID) })
 
-	safeGo("sendToGlobalRabbit", func() { sendToGlobalRabbit(jsonData, mycli.token, mycli.userID) })
+	// API sends already publish the legacy Message event in
+	// publishSentMessageEvent. SendMessage adds webhook/stdio delivery only.
+	if eventType != "SendMessage" {
+		safeGo("sendToGlobalRabbit", func() { publishEventToRabbit(jsonData, mycli.token, mycli.userID) })
+	}
 }
 
 func checkIfSubscribedToEvent(subscribedEvents []string, eventType string, userId string) bool {
 	if !Find(subscribedEvents, eventType) && !Find(subscribedEvents, "All") {
-		log.Warn().
+		// Debug, not Warn: subscribing to a subset of the events is the normal
+		// setup, so this fires once per discarded event. On a 150-session
+		// instance these two notices were ~90% of every line left at
+		// LOG_LEVEL=warn, rotating the log file every couple of minutes and
+		// taking the real warnings with them.
+		log.Debug().
 			Str("type", eventType).
 			Strs("subscribedEvents", subscribedEvents).
 			Str("userID", userId).
@@ -334,86 +455,72 @@ func checkIfSubscribedToEvent(subscribedEvents []string, eventType string, userI
 
 // Connects to Whatsapp Websocket on server startup if last state was connected
 func (s *server) connectOnStartup() {
-	rows, err := s.db.Queryx("SELECT id,name,token,jid,webhook,events,proxy_url,CASE WHEN s3_enabled THEN 'true' ELSE 'false' END AS s3_enabled,media_delivery,COALESCE(history, 0) as history,hmac_key FROM users WHERE connected=1")
-	if err != nil {
+	// Apply staging only to starts inside the configured window.
+	if settings := startupConnectSettingsFromEnv(); settings.Gap > 0 {
+		if settings.windowEnded(time.Now()) {
+			log.Info().Time("until", settings.Until).Msg("Staged startup connect window ended; connecting every session at once")
+		} else {
+			s.stagedStartupConnect(settings)
+			return
+		}
+	}
+	// Materialize the rows before starting sessions: cache loading and reservation
+	// both query the database and must work with a single available connection.
+	var users []startupUser
+	if err := s.db.Select(&users, "SELECT id,name,token FROM users WHERE connected=1"); err != nil {
 		log.Error().Err(err).Msg("DB Problem")
 		return
 	}
-	defer rows.Close()
-	for rows.Next() {
-		txtid := ""
-		token := ""
-		jid := ""
-		name := ""
-		webhook := ""
-		events := ""
-		proxy_url := ""
-		s3_enabled := ""
-		media_delivery := ""
-		var history int
-		var hmac_key []byte
-		err = rows.Scan(&txtid, &name, &token, &jid, &webhook, &events, &proxy_url, &s3_enabled, &media_delivery, &history, &hmac_key)
+	for _, user := range users {
+		_ = s.connectStartupUser(user)
+	}
+}
+
+// connectStartupUser starts the session of one connected=1 user. It returns the error of
+// prepareClientStart (errSessionActive when the user already has a session) after logging it.
+func (s *server) connectStartupUser(u startupUser) error {
+	info, found, err := s.cachedUserInfo(context.Background(), u.Token)
+	if err != nil || !found || info.Get("Id") != u.ID {
+		log.Warn().Err(err).Str("user_id", u.ID).Msg("Skipping unavailable startup user")
 		if err != nil {
-			log.Error().Err(err).Msg("DB Problem")
-			return
-		} else {
-			hmacKeyEncrypted := ""
-			if len(hmac_key) > 0 {
-				hmacKeyEncrypted = base64.StdEncoding.EncodeToString(hmac_key)
-			}
+			return err
+		}
+		return errors.New("startup user is unavailable")
+	}
+	txtid, token, jid, events := info.Get("Id"), u.Token, info.Get("Jid"), info.Get("Events")
+	log.Info().Str("userid", txtid).Msg("Connect to Whatsapp on startup")
+	// Gets and set subscription to webhook events
+	eventarray := strings.Split(events, ",")
 
-			log.Info().Str("userID", txtid).Msg("Connect to Whatsapp on startup")
-			v := Values{map[string]string{
-				"Id":               txtid,
-				"Name":             name,
-				"Jid":              jid,
-				"Webhook":          webhook,
-				"Token":            token,
-				"Proxy":            proxy_url,
-				"Events":           events,
-				"S3Enabled":        s3_enabled,
-				"MediaDelivery":    media_delivery,
-				"History":          fmt.Sprintf("%d", history),
-				"HmacKeyEncrypted": hmacKeyEncrypted,
-			}}
-			userinfocache.Set(token, v, cache.NoExpiration)
-			// Gets and set subscription to webhook events
-			eventarray := strings.Split(events, ",")
-
-			var subscribedEvents []string
-			if len(eventarray) == 1 && eventarray[0] == "" {
-				subscribedEvents = []string{}
-			} else {
-				for _, arg := range eventarray {
-					if !Find(supportedEventTypes, arg) {
-						log.Warn().Str("Type", arg).Msg("Event type discarded")
-						continue
-					}
-					if !Find(subscribedEvents, arg) {
-						subscribedEvents = append(subscribedEvents, arg)
-					}
-				}
-
-			}
-			eventstring := strings.Join(subscribedEvents, ",")
-			log.Info().Str("events", eventstring).Str("jid", jid).Msg("Attempt to connect")
-			session, reserved := reserveSession(txtid)
-			if !reserved {
-				log.Warn().Str("userID", txtid).Msg("Skipping startup connection because a session is already running")
+	var subscribedEvents []string
+	if len(eventarray) == 1 && eventarray[0] == "" {
+		subscribedEvents = []string{}
+	} else {
+		for _, arg := range eventarray {
+			if !Find(supportedEventTypes, arg) {
+				log.Warn().Str("Type", arg).Msg("Event type discarded")
 				continue
 			}
-			go s.startClient(txtid, jid, token, session)
-
-			// Initialize S3 client if configured
-			go func(userID string) {
-				GetS3Manager().EnsureClientFromDB(userID)
-			}(txtid)
+			if !Find(subscribedEvents, arg) {
+				subscribedEvents = append(subscribedEvents, arg)
+			}
 		}
+
 	}
-	err = rows.Err()
+	eventstring := strings.Join(subscribedEvents, ",")
+	log.Info().Str("events", eventstring).Str("jid", jid).Msg("Attempt to connect")
+	kill, _, err := s.prepareClientStart(txtid, false)
 	if err != nil {
-		log.Error().Err(err).Msg("DB Problem")
+		log.Warn().Err(err).Str("user_id", txtid).Msg("Skipping startup reconnect")
+		return err
 	}
+	go s.startClient(txtid, jid, token, kill)
+
+	// Initialize S3 client if configured
+	go func(userID string) {
+		GetS3Manager().EnsureClientFromDB(userID)
+	}(txtid)
+	return nil
 }
 
 func parseJID(arg string) (types.JID, bool) {
@@ -448,98 +555,11 @@ func jidUserKey(jid string) string {
 	return strings.SplitN(userPart, ":", 2)[0]
 }
 
-// jidLookupCandidates builds JID variants to try with sqlstore.GetDevice before
-// falling back to account-key matching across all stored devices.
-func jidLookupCandidates(textjid string) []types.JID {
-	jid, ok := parseJID(textjid)
-	if !ok {
-		return nil
-	}
-
-	seen := make(map[string]struct{})
-	var candidates []types.JID
-	add := func(candidate types.JID) {
-		if candidate.IsEmpty() {
-			return
-		}
-		key := candidate.String()
-		if _, exists := seen[key]; exists {
-			return
-		}
-		seen[key] = struct{}{}
-		candidates = append(candidates, candidate)
-	}
-
-	add(jid)
-	add(jid.ToNonAD())
-
-	userOnly, _, _ := strings.Cut(jid.User, ":")
-	if userOnly != "" {
-		add(types.NewJID(userOnly, jid.Server))
-		if jid.Server == types.DefaultUserServer || jid.Server == types.HiddenUserServer {
-			add(types.NewJID(userOnly, types.DefaultUserServer))
-		}
-	}
-
-	return candidates
-}
-
 func canonicalStoreJID(deviceStore *store.Device) string {
 	if deviceStore == nil || deviceStore.ID == nil {
 		return ""
 	}
 	return deviceStore.ID.ToNonAD().String()
-}
-
-// resolveDeviceStore loads an existing WhatsApp session from sqlstore. When
-// users.jid does not exactly match whatsmeow_device.jid (common after LID/AD
-// format changes), it falls back to matching by account key so reconnect does
-// not create a fresh device and force QR scan.
-func (s *server) resolveDeviceStore(ctx context.Context, textjid string) (*store.Device, string) {
-	if textjid != "" {
-		for _, candidate := range jidLookupCandidates(textjid) {
-			deviceStore, err := container.GetDevice(ctx, candidate)
-			if err != nil {
-				log.Error().Err(err).Str("jid", candidate.String()).Msg("Failed to get device")
-				continue
-			}
-			if resolved := canonicalStoreJID(deviceStore); resolved != "" {
-				if candidate.String() != textjid {
-					log.Info().
-						Str("user_jid", textjid).
-						Str("store_jid", deviceStore.ID.String()).
-						Str("resolved_jid", resolved).
-						Msg("Resolved device by JID variant")
-				}
-				return deviceStore, resolved
-			}
-		}
-
-		key := jidUserKey(textjid)
-		if key != "" {
-			allDevices, err := container.GetAllDevices(ctx)
-			if err != nil {
-				log.Error().Err(err).Msg("Failed to list devices from store")
-			} else {
-				for _, deviceStore := range allDevices {
-					if resolved := canonicalStoreJID(deviceStore); resolved != "" && jidUserKey(resolved) == key {
-						log.Info().
-							Str("user_jid", textjid).
-							Str("store_jid", deviceStore.ID.String()).
-							Str("resolved_jid", resolved).
-							Msg("Resolved device by account key")
-						return deviceStore, resolved
-					}
-				}
-			}
-		}
-
-		log.Warn().Str("jid", textjid).Msg("No store found for jid. Creating new device")
-	} else {
-		log.Warn().Msg("No jid found. Creating new device")
-	}
-
-	return container.NewDevice(), ""
 }
 
 func (s *server) syncUserJID(userID, token, oldJID, newJID string) {
@@ -551,10 +571,7 @@ func (s *server) syncUserJID(userID, token, oldJID, newJID string) {
 		return
 	}
 	if token != "" {
-		if myuserinfo, found := userinfocache.Get(token); found {
-			v := updateUserInfo(myuserinfo, "Jid", newJID)
-			userinfocache.Set(token, v, cache.NoExpiration)
-		}
+		updateCachedUserInfo(token, map[string]string{"Jid": newJID})
 	}
 	log.Info().Str("user_id", userID).Str("old_jid", oldJID).Str("resolved_jid", newJID).Msg("Synced user jid from whatsmeow store")
 }
@@ -617,6 +634,16 @@ func getPlatformTypeEnum(platformType string) *waCompanionReg.DeviceProps_Platfo
 	}
 }
 
+// webhookTLSConfig returns the TLS settings for webhook deliveries. Without
+// verification (the default, kept for backward compatibility) anyone on the
+// network path can impersonate the receiver and read or alter every event.
+func webhookTLSConfig(verify bool) *tls.Config {
+	if verify {
+		return &tls.Config{MinVersion: tls.VersionTLS12}
+	}
+	return &tls.Config{InsecureSkipVerify: true}
+}
+
 type clientAttemptResult int
 
 const (
@@ -625,15 +652,18 @@ const (
 	clientAttemptRestart
 )
 
-func (s *server) startClient(userID string, textjid string, token string, session *sessionControl) {
-	defer releaseSession(session)
-	select {
-	case <-session.stop:
+func (s *server) startClient(userID string, textjid string, token string, kill chan bool) {
+	// Release the reservation on every exit, including failed connection setup.
+	defer deleteKillChannel(userID, kill)
+	session := currentSession(userID)
+	if session == nil || session.kill != kill {
+		log.Error().Str("userID", userID).Msg("Refusing to start a client without a session reservation")
 		return
-	default:
 	}
+	ctx, cancel := sessionContext(kill)
+	defer cancel()
 
-	lease, err := acquireSessionLease(context.Background(), s.db, userID)
+	lease, err := acquireSessionLease(ctx, s.db, userID)
 	if err != nil {
 		if errors.Is(err, errSessionAlreadyOwned) {
 			log.Warn().Str("userID", userID).Msg("Session is already owned by another WuzAPI process")
@@ -646,7 +676,7 @@ func (s *server) startClient(userID string, textjid string, token string, sessio
 
 	for replacements := 0; ; {
 		attemptStart := time.Now()
-		result := s.startClientAttempt(userID, textjid, token, session)
+		result := s.startClientAttempt(ctx, userID, textjid, token, session)
 		if result != clientAttemptRestart {
 			return
 		}
@@ -671,23 +701,29 @@ func (s *server) startClient(userID string, textjid string, token string, sessio
 			Int("attempt", replacements).
 			Dur("backoff", backoff).
 			Msg("Waiting before recreating replaced WhatsApp session")
-		if waitForStopOrDuration(session, backoff) {
+		if !sleepContext(ctx, backoff) {
 			return
 		}
 	}
 }
 
-func (s *server) startClientAttempt(userID string, textjid string, token string, session *sessionControl) clientAttemptResult {
+func (s *server) startClientAttempt(sessionCtx context.Context, userID string, textjid string, token string, session *sessionControl) clientAttemptResult {
+	// Each attempt owns its connection work; canceling it never cancels the session.
+	ctx, cancel := context.WithCancel(sessionCtx)
+	defer cancel()
 	log.Info().Str("userid", userID).Str("jid", textjid).Msg("Starting websocket connection to Whatsapp")
 
 	// Connection retry constants
 	const maxConnectionRetries = 3
 	const connectionRetryBaseWait = 5 * time.Second
 
-	deviceStore, resolvedJID := s.resolveDeviceStore(context.Background(), textjid)
-	s.syncUserJID(userID, token, textjid, resolvedJID)
-
-	var err error
+	deviceStore, err := s.resolveDeviceStore(ctx, userID)
+	if err != nil {
+		log.Error().Err(err).Str("user_id", userID).Msg("Cannot resolve session device; refusing to select another device")
+		return clientAttemptFailed
+	}
+	applyContactPrivacy(deviceStore, contactStoreSkipped())
+	s.syncUserJID(userID, token, textjid, canonicalStoreJID(deviceStore))
 
 	clientLog := waLog.Stdout("Client", *waDebug, *colorOutput)
 
@@ -701,20 +737,22 @@ func (s *server) startClientAttempt(userID string, textjid string, token string,
 	client.InitialAutoReconnect = true
 
 	var webhookClient *resty.Client
-	var livenessCancel context.CancelFunc
 	var mycli MyClient
+	// Stop all connection work and clean up before making the slot releasable,
+	// including on QR setup errors and exhausted connection retries.
 	defer func() {
-		if livenessCancel != nil {
-			livenessCancel()
-		}
-		if client != nil {
-			client.Disconnect()
-		}
+		cancel()
+		client.Disconnect()
 		clientManager.DeleteWhatsmeowClientIf(userID, client)
 		clientManager.DeleteMyClientIf(userID, &mycli)
 		clientManager.DeleteHTTPClientIf(userID, webhookClient)
-		if _, dbErr := s.db.Exec(`UPDATE users SET qrcode='', connected=0 WHERE id=$1`, userID); dbErr != nil {
-			log.Error().Err(dbErr).Str("userID", userID).Msg("Failed to mark session disconnected during client cleanup")
+		deletePendingPasskeyForClient(userID, client)
+		// Temporary connection failures must not disable startup reconnects.
+		// Explicit disconnects and logouts update connected separately.
+		if err := s.clearSessionQRCode(userID); err != nil {
+			log.Error().Err(err).Msg("failed to clear QR code on session shutdown")
+		} else {
+			updateCachedQRCode(token, "")
 		}
 	}()
 
@@ -734,13 +772,12 @@ func (s *server) startClientAttempt(userID string, textjid string, token string,
 		health:         healthFor(userID),
 	}
 	mycli.regularLowSync.Store(true)
+	mycli.appStateRecovery = newAppStateRecovery(userID, client)
 	mycli.eventHandlerID = mycli.WAClient.AddEventHandler(mycli.myEventHandler)
 
 	// Store the MyClient in clientManager
 	clientManager.SetMyClient(userID, &mycli)
-	livenessCtx, cancelLiveness := context.WithCancel(context.Background())
-	livenessCancel = cancelLiveness
-	go mycli.startLivenessWatchdog(livenessCtx)
+	go mycli.startLivenessWatchdog(ctx)
 
 	// Webhook HTTP client for outgoing webhook deliveries.
 	webhookClient = resty.New()
@@ -749,7 +786,7 @@ func (s *server) startClientAttempt(userID string, textjid string, token string,
 		webhookClient.SetDebug(true)
 	}
 	webhookClient.SetTimeout(30 * time.Second)
-	webhookClient.SetTLSClientConfig(&tls.Config{InsecureSkipVerify: true})
+	webhookClient.SetTLSClientConfig(webhookTLSConfig(*webhookVerifyTLS))
 	webhookClient.OnError(func(req *resty.Request, err error) {
 		if v, ok := err.(*resty.ResponseError); ok {
 			// v.Response contains the last response from the server
@@ -771,14 +808,14 @@ func (s *server) startClientAttempt(userID string, textjid string, token string,
 	if err == nil && proxyURL != "" {
 		parsed, perr := url.Parse(proxyURL)
 		if perr != nil {
-			log.Warn().Err(perr).Str("proxy", proxyURL).Msg("Invalid proxy URL, skipping proxy setup")
+			log.Warn().Str("userid", userID).Msg("Invalid proxy URL, skipping proxy setup")
 		} else {
-			log.Info().Str("proxy", proxyURL).Bool("webhook_use_proxy", webhookUseProxy).Msg("Configuring proxy")
+			log.Info().Str("userid", userID).Bool("webhook_use_proxy", webhookUseProxy).Msg("Configuring proxy")
 
 			if parsed.Scheme == "socks5" || parsed.Scheme == "socks5h" {
 				dialer, derr := proxy.FromURL(parsed, nil)
 				if derr != nil {
-					log.Warn().Err(derr).Str("proxy", proxyURL).Msg("Failed to build SOCKS proxy dialer, skipping proxy setup")
+					log.Warn().Str("userid", userID).Msg("Failed to build SOCKS proxy dialer, skipping proxy setup")
 				} else {
 					client.SetSOCKSProxy(dialer, whatsmeow.SetProxyOptions{})
 					log.Info().Msg("SOCKS proxy configured for WhatsApp connection")
@@ -803,7 +840,7 @@ func (s *server) startClientAttempt(userID string, textjid string, token string,
 
 	if client.Store.ID == nil {
 		// No ID stored, new login
-		qrChan, err := client.GetQRChannel(context.Background())
+		qrChan, err := client.GetQRChannel(ctx)
 		if err != nil {
 			// This error means that we're already logged in, so ignore it.
 			if !errors.Is(err, whatsmeow.ErrQRStoreContainsID) {
@@ -811,25 +848,21 @@ func (s *server) startClientAttempt(userID string, textjid string, token string,
 				return clientAttemptFailed
 			}
 		} else {
-			err = client.Connect() // Must connect to generate QR code
+			err = client.ConnectContext(ctx) // Must connect to generate QR code
 			if err != nil {
 				log.Error().Err(err).Msg("Failed to connect client")
 				return clientAttemptFailed
 			}
 
-			myuserinfo, found := userinfocache.Get(token)
+			paired := false
 
-		qrEvents:
 			for {
-				var evt whatsmeow.QRChannelItem
-				var ok bool
-				select {
-				case <-session.stop:
-					return clientAttemptStopped
-				case evt, ok = <-qrChan:
-					if !ok {
-						break qrEvents
+				evt, ok := receiveSessionQR(ctx, qrChan)
+				if !ok {
+					if ctx.Err() != nil {
+						return clientAttemptStopped
 					}
+					break
 				}
 				if evt.Event == "code" {
 					// Display QR code in terminal (useful for testing/developing)
@@ -845,12 +878,8 @@ func (s *server) startClientAttempt(userID string, textjid string, token string,
 					_, err := s.db.Exec(sqlStmt, base64qrcode, userID)
 					if err != nil {
 						log.Error().Err(err).Msg(sqlStmt)
-					} else {
-						if found {
-							v := updateUserInfo(myuserinfo, "Qrcode", base64qrcode)
-							userinfocache.Set(token, v, cache.NoExpiration)
-							log.Info().Str("qrcode", base64qrcode).Msg("update cache userinfo with qr code")
-						}
+					} else if updateCachedQRCode(token, base64qrcode) {
+						log.Info().Msg("update cache userinfo with qr code")
 					}
 
 					//send QR code with webhook
@@ -874,14 +903,12 @@ func (s *server) startClientAttempt(userID string, textjid string, token string,
 					if err != nil {
 						log.Error().Err(err).Msg(sqlStmt)
 					} else {
-						if found {
-							v := updateUserInfo(myuserinfo, "Qrcode", "")
-							userinfocache.Set(token, v, cache.NoExpiration)
-						}
+						updateCachedQRCode(token, "")
 					}
 					log.Warn().Msg("QR timeout killing channel")
 					return clientAttemptStopped
 				} else if evt.Event == "success" {
+					paired = true
 					log.Info().Msg("QR pairing ok!")
 					// Clear QR code after pairing
 					sqlStmt := `UPDATE users SET qrcode='', connected=1 WHERE id=$1`
@@ -889,10 +916,7 @@ func (s *server) startClientAttempt(userID string, textjid string, token string,
 					if err != nil {
 						log.Error().Err(err).Msg(sqlStmt)
 					} else {
-						if found {
-							v := updateUserInfo(myuserinfo, "Qrcode", "")
-							userinfocache.Set(token, v, cache.NoExpiration)
-						}
+						updateCachedQRCode(token, "")
 					}
 				} else if evt.Event == "passkey-request" {
 					if evt.PasskeyRequest != nil {
@@ -927,7 +951,7 @@ func (s *server) startClientAttempt(userID string, textjid string, token string,
 							postmap["code"] = evt.PasskeyConfirmation.Code
 							postmap["skipHandoffUX"] = evt.PasskeyConfirmation.SkipHandoffUX
 							sendEventWithWebHook(&mycli, postmap, "")
-							log.Info().Str("code", evt.PasskeyConfirmation.Code).Msg("Passkey confirmation code sent to frontend")
+							log.Info().Msg("Passkey confirmation code sent to frontend")
 						}
 					}
 				} else if evt.Event == "error" {
@@ -943,42 +967,26 @@ func (s *server) startClientAttempt(userID string, textjid string, token string,
 					log.Info().Str("event", evt.Event).Msg("Login event")
 				}
 			}
+
+			// The QR channel closed. Whatsmeow closes it on every final event,
+			// but only a QR timeout signals the kill channel above. After a
+			// pairing error (or another final event without a login), this
+			// goroutine would otherwise wait on ctx forever with a dead socket,
+			// and every later /session/connect gets errSessionActive until an
+			// explicit disconnect or a restart.
+			if qrPairingFailed(paired, client) {
+				log.Warn().Str("userid", userID).Msg("QR pairing ended without login, stopping session")
+				return clientAttemptFailed
+			}
 		}
 
 	} else {
 		// Already logged in, just connect
 		log.Info().Msg("Already logged in, just connect")
 
-		// Retry logic with linear backoff
-		var lastErr error
-
-		for attempt := 0; attempt < maxConnectionRetries; attempt++ {
-			if attempt > 0 {
-				waitTime := time.Duration(attempt) * connectionRetryBaseWait
-				log.Warn().
-					Int("attempt", attempt+1).
-					Int("max_retries", maxConnectionRetries).
-					Dur("wait_time", waitTime).
-					Msg("Retrying connection after delay")
-				if waitForStopOrDuration(session, waitTime) {
-					return clientAttemptStopped
-				}
-			}
-
-			err = client.Connect()
-			if err == nil {
-				log.Info().
-					Int("attempt", attempt+1).
-					Msg("Successfully connected to WhatsApp")
-				break
-			}
-
-			lastErr = err
-			log.Warn().
-				Err(err).
-				Int("attempt", attempt+1).
-				Int("max_retries", maxConnectionRetries).
-				Msg("Failed to connect to WhatsApp")
+		lastErr := connectSessionWithRetry(ctx, client.ConnectContext, maxConnectionRetries, connectionRetryBaseWait)
+		if ctx.Err() != nil {
+			return clientAttemptStopped
 		}
 
 		if lastErr != nil {
@@ -987,16 +995,6 @@ func (s *server) startClientAttempt(userID string, textjid string, token string,
 				Str("userid", userID).
 				Int("attempts", maxConnectionRetries).
 				Msg("Failed to connect to WhatsApp after all retry attempts")
-
-			clientManager.DeleteWhatsmeowClientIf(userID, client)
-			clientManager.DeleteMyClientIf(userID, &mycli)
-			clientManager.DeleteHTTPClientIf(userID, webhookClient)
-
-			sqlStmt := `UPDATE users SET qrcode='', connected=0 WHERE id=$1`
-			_, dbErr := s.db.Exec(sqlStmt, userID)
-			if dbErr != nil {
-				log.Error().Err(dbErr).Msg("Failed to update user status after connection error")
-			}
 
 			// Use the existing mycli instance from outer scope
 			postmap := make(map[string]interface{})
@@ -1011,8 +1009,27 @@ func (s *server) startClientAttempt(userID string, textjid string, token string,
 		}
 	}
 
+	// Keep ownership through temporary disconnections until an explicit shutdown
+	// or a replacement request arrives.
+	if *socketRecoveryEnabled && client.Store.ID != nil {
+		recovery := newSocketRecovery(ctx, cancel, client)
+		if clientManager.registerSocketRecovery(userID, recovery) {
+			recoveryDone := make(chan struct{})
+			go func() {
+				defer close(recoveryDone)
+				recovery.run(userID, socketRecoveryGrace)
+			}()
+			// Wait for an in-flight reconnect so it cannot outlive this client.
+			defer func() {
+				clientManager.removeSocketRecovery(userID, recovery)
+				cancel()
+				<-recoveryDone
+			}()
+		}
+	}
+
 	select {
-	case <-session.stop:
+	case <-ctx.Done():
 		log.Info().Str("userid", userID).Uint64("generation", session.generation).Msg("Received session stop signal")
 		return clientAttemptStopped
 	case reason := <-session.restart:
@@ -1023,6 +1040,13 @@ func (s *server) startClientAttempt(userID string, textjid string, token string,
 			Msg("Client attempt requested a session replacement")
 		return clientAttemptRestart
 	}
+}
+
+// updateCachedQRCode updates only the Qrcode field on the latest cached
+// userinfo entry for token so QR refreshes, timeouts, and pairing completion do
+// not overwrite concurrent updates (such as Jid from PairSuccess or Webhook/Events).
+func updateCachedQRCode(token, qrCode string) bool {
+	return updateCachedUserInfo(token, map[string]string{"Qrcode": qrCode})
 }
 
 func (mycli *MyClient) sendAutomaticPresence() {
@@ -1047,11 +1071,6 @@ func (mycli *MyClient) scheduleSessionReplacement(reason string) {
 	if mycli.health != nil {
 		mycli.health.recordDisconnect(reason)
 	}
-	if mycli.db != nil {
-		if _, err := mycli.db.Exec(`UPDATE users SET connected=0 WHERE id=$1`, mycli.userID); err != nil {
-			log.Error().Err(err).Str("userID", mycli.userID).Msg("Failed to mark session disconnected before replacement")
-		}
-	}
 	if mycli.session != nil {
 		mycli.session.requestRestart(reason)
 	}
@@ -1059,6 +1078,10 @@ func (mycli *MyClient) scheduleSessionReplacement(reason string) {
 
 func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 	mycli.recordHealth(rawEvt)
+	if groupEventsIgnored() && shouldDropGroupEvent(rawEvt) {
+		return
+	}
+
 	txtid := mycli.userID
 	postmap := make(map[string]interface{})
 	postmap["event"] = rawEvt
@@ -1071,14 +1094,33 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 	path := ""
 	lookup := &clientMessageLookup{s: mycli.s, client: mycli, userID: mycli.userID}
 
+	// The normalized Watchdog event is delivered next to the native one below.
+	switch rawEvt.(type) {
+	case *events.DeleteForMe, *events.Archive, *events.ClearChat, *events.DeleteChat, *events.Mute:
+		if normalizedEvent, ok := watchdogEventPayload(rawEvt, lookup); ok {
+			sendEventWithWebHook(mycli, normalizedEvent, "")
+		}
+		log.Info().Str("event", fmt.Sprintf("%T", rawEvt)).Msg("App state mutation received")
+	}
+
 	switch evt := rawEvt.(type) {
 	case *events.AppStateSyncComplete:
 		if evt.Name == appstate.WAPatchRegularLow {
 			mycli.regularLowSync.Store(false)
 		}
+		if mycli.appStateRecovery != nil {
+			mycli.appStateRecovery.completed(evt)
+		}
 		if len(mycli.WAClient.Store.PushName) > 0 && evt.Name == appstate.WAPatchCriticalBlock {
 			mycli.sendAutomaticPresence()
 		}
+	case *events.AppStateSyncError:
+		if mycli.appStateRecovery == nil {
+			log.Warn().Str("userID", txtid).Str("collection", string(evt.Name)).Bool("fullSync", evt.FullSync).Err(evt.Error).Msg("App state sync failed")
+			break
+		}
+		recovery, ctx := mycli.appStateRecovery, mycli.WAClient.BackgroundEventCtx
+		safeGo("appstate-recovery", func() { recovery.handleError(ctx, evt, time.Now()) })
 	case *events.Connected, *events.PushNameSetting:
 		if _, ok := rawEvt.(*events.Connected); ok {
 			mycli.lastConnected.Store(time.Now().UnixNano())
@@ -1100,22 +1142,22 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		}
 		if mycli.WAClient.Store != nil && mycli.WAClient.Store.ID != nil {
 			connectedJID := mycli.WAClient.Store.ID.ToNonAD().String()
-			query := mycli.db.Rebind(`UPDATE users SET jid=? WHERE id=?`)
-			if _, err := mycli.db.Exec(query, connectedJID, mycli.userID); err != nil {
+			query := mycli.db.Rebind(`UPDATE users SET jid=?, device_jid=? WHERE id=?`)
+			if _, err := mycli.db.Exec(query, connectedJID, mycli.WAClient.Store.ID.String(), mycli.userID); err != nil {
 				log.Warn().Err(err).Str("user_id", mycli.userID).Msg("Failed to persist JID on connect")
-			} else if myuserinfo, found := userinfocache.Get(mycli.token); found {
-				v := updateUserInfo(myuserinfo, "Jid", connectedJID)
-				userinfocache.Set(mycli.token, v, cache.NoExpiration)
+			} else {
+				updateCachedUserInfo(mycli.token, map[string]string{"Jid": connectedJID})
 			}
 		}
 	case *events.PairSuccess:
+		applyContactPrivacy(mycli.WAClient.Store, contactStoreSkipped())
 		log.Info().Str("userid", mycli.userID).Str("ID", evt.ID.String()).Str("BusinessName", evt.BusinessName).Str("Platform", evt.Platform).Msg("QR Pair Success")
-		jidStr := evt.ID.String()
+		jidStr := evt.ID.ToNonAD().String()
 		if mycli.WAClient.Store != nil && mycli.WAClient.Store.ID != nil {
 			jidStr = mycli.WAClient.Store.ID.ToNonAD().String()
 		}
-		sqlStmt := mycli.db.Rebind(`UPDATE users SET jid=? WHERE id=?`)
-		_, err := mycli.db.Exec(sqlStmt, jidStr, mycli.userID)
+		sqlStmt := mycli.db.Rebind(`UPDATE users SET jid=?, device_jid=? WHERE id=?`)
+		_, err := mycli.db.Exec(sqlStmt, jidStr, evt.ID.String(), mycli.userID)
 		if err != nil {
 			log.Error().Err(err).Msg(sqlStmt)
 			return
@@ -1130,8 +1172,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		} else {
 			txtid = myuserinfo.(Values).Get("Id")
 			token := myuserinfo.(Values).Get("Token")
-			v := updateUserInfo(myuserinfo, "Jid", jidStr)
-			userinfocache.Set(token, v, cache.NoExpiration)
+			updateCachedUserInfo(token, map[string]string{"Jid": jidStr})
 			log.Info().Str("jid", jidStr).Str("userid", txtid).Msg("User information set")
 		}
 
@@ -1237,7 +1278,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		lastMessageCache.Set(mycli.userID, &evt.Info, cache.DefaultExpiration)
 		myuserinfo, found := userinfocache.Get(mycli.token)
 		if !found {
-			err := mycli.db.Get(&s3Config, "SELECT CASE WHEN s3_enabled = 1 THEN 'true' ELSE 'false' END AS s3_enabled, media_delivery FROM users WHERE id = $1", txtid)
+			err := mycli.db.Get(&s3Config, loadUserS3DeliverySQL, txtid)
 			if err != nil {
 				log.Error().Err(err).Msg("onMessage Failed to get S3 config from DB as it was not on cache")
 				s3Config.Enabled = "false"
@@ -1269,7 +1310,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			metaParts = append(metaParts, "ephemeral")
 		}
 
-		log.Info().Str("id", evt.Info.ID).Str("source", evt.Info.SourceString()).Str("parts", strings.Join(metaParts, ", ")).Msg("Message Received")
+		log.Debug().Str("id", evt.Info.ID).Str("source", evt.Info.SourceString()).Str("parts", strings.Join(metaParts, ", ")).Msg("Message Received")
 
 		// If this is a poll vote, decrypt the E2E-encrypted payload so the
 		// webhook can expose which options were selected. Votes arrive as
@@ -1307,11 +1348,16 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 					}
 				}
 
-				postmap["pollVote"] = map[string]interface{}{
+				pollVote := map[string]interface{}{
 					"pollCreationMsgID": pollMsgID,
 					"selectedOptions":   selected,
 					"selectedHashesB64": hashB64,
 				}
+				postmap["pollVote"] = pollVote
+
+				// The same data as its own event, so a session that does not
+				// subscribe to Message still learns the vote.
+				sendEventWithWebHook(mycli, pollVoteEvent(&evt.Info, pollVote), "")
 			}
 		}
 
@@ -1415,13 +1461,13 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 				if protocolMsg.GetKey() != nil {
 					textContent = protocolMsg.GetKey().GetID() // Store the deleted message ID
 				}
-				log.Info().Str("deletedMessageID", textContent).Str("messageID", evt.Info.ID).Msg("Delete message detected")
+				log.Debug().Str("deletedMessageID", textContent).Str("messageID", evt.Info.ID).Msg("Delete message detected")
 				// Check for message edits
 			} else if edit, ok := historyEdit(evt.Message); ok {
 				messageType = "edit"
 				replyToMessageID = edit.target
 				textContent = edit.text
-				log.Info().Str("editedMessageID", replyToMessageID).Str("messageID", evt.Info.ID).Msg("Edit message detected")
+				log.Debug().Str("editedMessageID", replyToMessageID).Str("messageID", evt.Info.ID).Msg("Edit message detected")
 				// Check for reactions
 			} else if reaction := evt.Message.GetReactionMessage(); reaction != nil {
 				messageType = "reaction"
@@ -1499,6 +1545,12 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 				}
 			}
 
+			if messageType == "text" {
+				if kind, content := historySpecialMessage(evt.Message); kind != "" {
+					messageType, textContent = kind, content
+				}
+			}
+
 			// Check for replies in regular conversation messages too
 			if messageType == "text" && replyToMessageID == "" {
 				// For regular text messages, check if there's context info indicating a reply
@@ -1518,7 +1570,6 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 
 			// Only save if there's meaningful content (including delete messages)
 			if textContent != "" || mediaLink != "" || (messageType != "text" && messageType != "reaction") || messageType == "delete" {
-				// Serializar evt para JSON
 				evtJSON, err := json.Marshal(evt)
 				if err != nil {
 					log.Error().Err(err).Msg("Failed to marshal event to JSON")
@@ -1535,14 +1586,10 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 					mediaLink,
 					replyToMessageID,
 					string(evtJSON),
+					evt.Info.Timestamp,
 				)
 				if err != nil {
 					log.Error().Err(err).Msg("Failed to save message to history")
-				} else {
-					err = mycli.s.trimMessageHistory(mycli.userID, evt.Info.Chat.String(), historyLimit)
-					if err != nil {
-						log.Error().Err(err).Msg("Failed to trim message history")
-					}
 				}
 			} else {
 				log.Debug().Str("messageType", messageType).Str("messageID", evt.Info.ID).Msg("Skipping empty message from history")
@@ -1558,7 +1605,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		dowebhook = 1
 		//if evt.Type == events.ReceiptTypeRead || evt.Type == events.ReceiptTypeReadSelf {
 		if evt.Type == types.ReceiptTypeRead || evt.Type == types.ReceiptTypeReadSelf {
-			log.Info().Strs("id", evt.MessageIDs).Str("source", evt.SourceString()).Str("timestamp", fmt.Sprintf("%v", evt.Timestamp)).Msg("Message was read")
+			log.Debug().Strs("id", evt.MessageIDs).Str("source", evt.SourceString()).Str("timestamp", fmt.Sprintf("%v", evt.Timestamp)).Msg("Message was read")
 			//if evt.Type == events.ReceiptTypeRead {
 			if evt.Type == types.ReceiptTypeRead {
 				postmap["state"] = "Read"
@@ -1568,7 +1615,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			//} else if evt.Type == events.ReceiptTypeDelivered {
 		} else if evt.Type == types.ReceiptTypeDelivered {
 			postmap["state"] = "Delivered"
-			log.Info().Str("id", evt.MessageIDs[0]).Str("source", evt.SourceString()).Str("timestamp", fmt.Sprintf("%v", evt.Timestamp)).Msg("Message delivered")
+			log.Debug().Str("id", evt.MessageIDs[0]).Str("source", evt.SourceString()).Str("timestamp", fmt.Sprintf("%v", evt.Timestamp)).Msg("Message delivered")
 		} else {
 			// Discard webhooks for inactive or other delivery types
 			return
@@ -1596,6 +1643,21 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		// Save HistorySync messages to message_history table
 		if evt.Data != nil && evt.Data.Conversations != nil {
 			go func() {
+
+				// Local retention does not control HistorySync webhook delivery.
+				// Avoid processing disabled/deleted users; each insert rechecks the
+				// setting transactionally in case it changes during this batch.
+				var limit int
+				err := mycli.db.Get(&limit, mycli.db.Rebind("SELECT COALESCE(history, 0) FROM users WHERE id=?"), mycli.userID)
+				if err != nil {
+					if err != sql.ErrNoRows {
+						log.Error().Err(err).Str("userID", mycli.userID).Msg("Failed to read HistorySync retention setting")
+					}
+					return
+				}
+				if limit <= 0 {
+					return
+				}
 
 				// Get the account owner's JID for messages sent by the instance
 				accountOwnerJID := ""
@@ -1657,6 +1719,10 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 							if chatJID.Server == types.GroupServer || chatJID.Server == types.BroadcastServer {
 								// Group message: use participant JID
 								senderJID = participantJID
+								if senderJID == "" {
+									// HistorySync may put the sender on WebMessageInfo instead of MessageKey.
+									senderJID = msg.Message.GetParticipant()
+								}
 							} else {
 								// Direct message: sender is the chat itself (chat_jid)
 								senderJID = chatJID.String()
@@ -1665,7 +1731,16 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 
 						// If senderJID is still empty, skip this message
 						if senderJID == "" {
-							log.Warn().Str("messageID", messageID).Msg("Cannot determine sender JID, skipping message")
+							// Say which chat and kind of entry this is (a system notice has a stub type, a message has
+							// content) so the skipped entries can be told apart from messages that lost their sender.
+							log.Warn().
+								Str("userID", mycli.userID).
+								Str("messageID", messageID).
+								Str("chatJID", chatJID.String()).
+								Str("stubType", msg.Message.GetMessageStubType().String()).
+								Bool("hasContent", msg.Message.GetMessage() != nil).
+								Bool("isGroupHistoryMessage", msg.Message.GetIsGroupHistoryMessage()).
+								Msg("Cannot determine sender JID, skipping message")
 							continue
 						}
 
@@ -1732,6 +1807,12 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 							}
 						}
 
+						if messageType == "unknown" {
+							if kind, content := historySpecialMessage(message); kind != "" {
+								messageType, textContent = kind, content
+							}
+						}
+
 						// Set default text for media messages without captions
 						if textContent == "" && messageType != "text" && messageType != "reaction" && messageType != "delete" {
 							switch messageType {
@@ -1754,8 +1835,12 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 
 						// Get message timestamp
 						msgTimestamp := time.Now()
+						// sentAt stays zero (stored as NULL) when the sync didn't include a send time,
+						// rather than recording the sync time as the send time.
+						var sentAt time.Time
 						if timestamp := msg.Message.GetMessageTimestamp(); timestamp > 0 {
 							msgTimestamp = time.Unix(int64(timestamp), 0)
+							sentAt = msgTimestamp
 						}
 
 						// Parse sender JID for MessageInfo
@@ -1771,7 +1856,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 						} else {
 							if chatJID.Server == types.GroupServer || chatJID.Server == types.BroadcastServer {
 								// Group: use participant JID
-								participant := messageKey.GetParticipant()
+								participant := senderJID
 								if participant != "" {
 									var pErr error
 									senderJIDForInfo, pErr = types.ParseJID(participant)
@@ -1850,6 +1935,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 								mediaLink,
 								quotedMessageID,
 								string(evtJSON),
+								sentAt,
 							)
 							if err != nil {
 								log.Error().Err(err).
@@ -1873,12 +1959,6 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			}()
 		}
 
-	case *events.DeleteForMe, *events.Archive, *events.ClearChat, *events.DeleteChat, *events.Mute:
-		if normalizedEvent, ok := watchdogEventPayload(evt, lookup); ok {
-			postmap = normalizedEvent
-			dowebhook = 1
-		}
-		log.Info().Str("event", fmt.Sprintf("%T", evt)).Msg("App state mutation received")
 	case *events.AppState:
 		if normalizedEvent, ok := watchdogEventPayload(evt, lookup, mycli.regularLowSync.Load()); ok {
 			postmap = normalizedEvent
@@ -1899,10 +1979,37 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			log.Error().Err(err).Msg(sqlStmt)
 			return
 		}
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		if err := mycli.s.deleteSessionDevice(cleanupCtx, mycli.userID); err != nil {
+			log.Error().Err(err).Str("user_id", mycli.userID).Msg("Failed to remove logged-out device store")
+		}
+		cleanupCancel()
 	case *events.ChatPresence:
 		postmap["type"] = "ChatPresence"
 		dowebhook = 1
-		log.Info().Str("state", fmt.Sprintf("%s", evt.State)).Str("media", fmt.Sprintf("%s", evt.Media)).Str("chat", evt.MessageSource.Chat.String()).Str("sender", evt.MessageSource.Sender.String()).Msg("Chat Presence received")
+		log.Debug().Str("state", fmt.Sprintf("%s", evt.State)).Str("media", fmt.Sprintf("%s", evt.Media)).Str("chat", evt.MessageSource.Chat.String()).Str("sender", evt.MessageSource.Sender.String()).Msg("Chat Presence received")
+	case *events.LabelEdit:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "LabelEdit"
+		dowebhook = 1
+	case *events.LabelAssociationChat:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "LabelAssociationChat"
+		dowebhook = 1
+	case *events.LabelAssociationMessage:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "LabelAssociationMessage"
+		dowebhook = 1
+	case *events.CallReject:
+		postmap["type"] = "CallReject"
+		dowebhook = 1
+		log.Info().Str("event", fmt.Sprintf("%+v", evt)).Msg("Got call reject")
 	case *events.CallOffer:
 		postmap["type"] = "CallOffer"
 		dowebhook = 1
@@ -1984,11 +2091,10 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 				"",
 				"",
 				string(evtJSON),
+				evt.Info.Timestamp,
 			)
 			if err != nil {
 				log.Error().Err(err).Msg("Failed to save UndecryptableMessage to history")
-			} else {
-				_ = mycli.s.trimMessageHistory(mycli.userID, evt.Info.Chat.String(), historyLimit)
 			}
 		}
 	case *events.MediaRetry:
@@ -1997,6 +2103,9 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		log.Info().Str("messageID", evt.MessageID).Msg("Media retry event")
 	case *events.GroupInfo:
 		postmap["type"] = "GroupInfo"
+		if changes := groupParticipantChanges(evt); len(changes) > 0 {
+			postmap["groupParticipants"] = changes
+		}
 		dowebhook = 1
 		log.Info().Str("jid", evt.JID.String()).Msg("Group info updated")
 		if evt.Name != nil && evt.Name.Name != "" {
@@ -2009,6 +2118,72 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		if evt.Name != "" {
 			cacheGroupName(mycli.userID, evt.JID, evt.Name)
 		}
+	case *events.Archive:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "Archive"
+		dowebhook = 1
+	case *events.Pin:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "Pin"
+		dowebhook = 1
+	case *events.Mute:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "Mute"
+		dowebhook = 1
+	case *events.Star:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "Star"
+		dowebhook = 1
+	case *events.DeleteChat:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "DeleteChat"
+		dowebhook = 1
+	case *events.ClearChat:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "ClearChat"
+		dowebhook = 1
+	case *events.MarkChatAsRead:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "MarkChatAsRead"
+		dowebhook = 1
+	case *events.DeleteForMe:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "DeleteForMe"
+		dowebhook = 1
+	case *events.Contact:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "Contact"
+		dowebhook = 1
+	case *events.PushName:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "PushName"
+		dowebhook = 1
+	case *events.BusinessName:
+		if appStateFromFullSync(evt) {
+			break
+		}
+		postmap["type"] = "BusinessName"
+		dowebhook = 1
 	case *events.Picture:
 		postmap["type"] = "Picture"
 		dowebhook = 1
@@ -2095,7 +2270,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 	case *events.FBMessage:
 		postmap["type"] = "FBMessage"
 		dowebhook = 1
-		log.Info().Str("info", evt.Info.SourceString()).Msg("Facebook message received")
+		log.Debug().Str("info", evt.Info.SourceString()).Msg("Facebook message received")
 	case *events.PairPasskeyRequest:
 		storePendingPasskey(mycli.userID, &PendingPasskeyState{
 			Request: evt,
@@ -2110,7 +2285,7 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 		postmap["code"] = evt.Code
 		postmap["skipHandoffUX"] = evt.SkipHandoffUX
 		dowebhook = 1
-		log.Info().Str("code", evt.Code).Bool("skipHandoffUX", evt.SkipHandoffUX).Msg("Passkey confirmation received")
+		log.Info().Bool("skipHandoffUX", evt.SkipHandoffUX).Msg("Passkey confirmation received")
 	case *events.PairPasskeyError:
 		postmap["type"] = "PairPasskeyError"
 		postmap["error"] = evt.Error.Error()
@@ -2128,7 +2303,9 @@ func (mycli *MyClient) myEventHandler(rawEvt interface{}) {
 			Msg("Permanent disconnect; scheduling session replacement")
 		mycli.scheduleSessionReplacement("permanent_disconnect:" + evt.PermanentDisconnectDescription())
 	default:
-		log.Warn().Str("event", fmt.Sprintf("%+v", evt)).Msg("Unhandled event")
+		// Unhandled events may contain personal data. Keep the diagnostic
+		// limited to the type, including for newly introduced event types.
+		log.Warn().Str("event", fmt.Sprintf("%T", evt)).Msg("Unhandled event")
 	}
 
 	if dowebhook == 1 {
