@@ -235,6 +235,7 @@
             <a class="nav-link" href="#webhook">Webhook</a>
             <a class="nav-link" href="#chat">Chat</a>
             <a class="nav-link" href="#user">User</a>
+            <a class="nav-link" href="#labels">Labels</a>
             <a class="nav-link" href="#group">Group</a>
             <a class="nav-link" href="#admin">Admin</a>
             <a class="nav-link" href="#newsletter">Newsletter</a>
@@ -424,14 +425,14 @@
 
             <div class="endpoint">
                 <h3><span class="method get">GET</span> <span class="path">/session/status</span></h3>
-                <p>Gets the current connection and session status.</p>
+                <p>Gets the current connection and session status. While waiting for staged startup connect, the response also includes <code>startupPending: true</code> and <code>startupConnectAt</code>, an RFC3339 estimate. These fields also appear in <code>/admin/users</code> rows while waiting and are absent otherwise. Configure staging with <code>WUZAPI_STARTUP_CONNECT_GAP</code>; disconnecting a waiting session cancels its turn.</p>
                 
                 <h4>Response:</h4>
                 <pre><code class="language-json">{
   "code": 200,
   "data": {
-    "Connected": true,
-    "LoggedIn": true
+    "connected": true,
+    "loggedIn": true
   },
   "success": true
 }</code></pre>
@@ -450,6 +451,48 @@
   "success": true
 }</code></pre>
             </div>
+
+            <div class="endpoint">
+                <h3><span class="method post">POST</span> <span class="path">/session/appstate/reset</span></h3>
+                <p>Last resort for app state collections whose server snapshot never verifies (for example <code>mismatching LTHash</code>) and that the primary device does not repair when asked for a fresh copy, so every write to them (archive, pin, mute, unread, labels) fails with 409 conflict. Asks the primary device to reset the given collections. <strong>This logs out every linked device of the account, including this session; each one must be linked again.</strong> It is never sent automatically.</p>
+                <p>Authenticate with your user <code>token</code> header. Stdio: <code>session.appstate.reset</code>. Requires a connected, logged-in session. Unknown fields and trailing JSON are rejected.</p>
+                <table class="api-table">
+                <thead>
+                <tr>
+                <th>Parameter</th>
+                <th>Type</th>
+                <th>Notes</th>
+                </tr>
+                </thead>
+                <tbody>
+                <tr>
+                <td>Collections (required)</td>
+                <td>array of strings</td>
+                <td>One or more of <code>critical_block</code>, <code>critical_unblock_low</code>, <code>regular_high</code>, <code>regular</code>, <code>regular_low</code>. Duplicates are ignored.</td>
+                </tr>
+                <tr>
+                <td>Confirm (required)</td>
+                <td>boolean</td>
+                <td>Must be <code>true</code>.</td>
+                </tr>
+                </tbody>
+                </table>
+                <pre><code class="language-json">{
+  "Collections": ["regular_low"],
+  "Confirm": true
+}</code></pre>
+                <h4>Response:</h4>
+                <pre><code class="language-json">{
+  "code": 200,
+  "data": {
+    "Details": "App state reset requested; the primary device will log out all linked devices",
+    "Id": "3EB0C767D0D1A6F4FD29",
+    "Collections": ["regular_low"]
+  },
+  "success": true
+}</code></pre>
+                <p>There is no other response: the primary device answers by logging out the linked devices. Invalid payloads return 400, invalid authentication 401, and no session, not logged in, not connected or a send failure 500.</p>
+            </div>
         </section>
 
         <section id="webhook">
@@ -462,6 +505,7 @@
                 <h2 class="mb-0">Webhook</h2>
             </div>
             <p>Endpoints to configure webhooks that will receive event notifications.</p>
+            <p>Chat/contact changes can be subscribed to as <code>Archive</code>, <code>Pin</code>, <code>Mute</code>, <code>Star</code>, <code>DeleteChat</code>, <code>ClearChat</code>, <code>MarkChatAsRead</code>, <code>DeleteForMe</code>, <code>Contact</code>, <code>PushName</code>, and <code>BusinessName</code>. <code>All</code> includes them. The original event is preserved in the <code>event</code> field; full-sync snapshot actions are skipped. Group-scoped changes respect <code>WUZAPI_IGNORE_GROUP_EVENTS</code>. With <code>WUZAPI_SKIP_CONTACTS</code>, name-change notifications are normally absent, but live contact/settings events can still be delivered. These notifications do not automatically clear local message history.</p>
 
             <div class="endpoint">
                 <h3><span class="method get">GET</span> <span class="path">/webhook</span></h3>
@@ -655,10 +699,29 @@
                         <li><code>OfflineSyncPreview</code> - Offline synchronization preview</li>
                     </ul>
                     
+                    <h4>Chat and Contact State</h4>
+                    <ul>
+                        <li><code>Star</code> - Message starred or unstarred</li>
+                        <li><code>LabelEdit</code> - Label created, edited or deleted</li>
+                        <li><code>LabelAssociationChat</code> - Label added to or removed from a chat</li>
+                        <li><code>LabelAssociationMessage</code> - Label added to or removed from a message</li>
+                        <li><code>MarkChatAsRead</code> - Chat marked as read or unread</li>
+                        <li><code>DeleteForMe</code> - Message deleted for the account only</li>
+                        <li><code>DeleteChat</code> - Chat deleted</li>
+                        <li><code>ClearChat</code> - Chat cleared</li>
+                        <li><code>Archive</code> - Chat archived or unarchived</li>
+                        <li><code>Pin</code> - Chat pinned or unpinned</li>
+                        <li><code>Mute</code> - Chat muted or unmuted</li>
+                        <li><code>Contact</code> - Contact list entry modified from another device</li>
+                        <li><code>PushName</code> - Contact push name changed</li>
+                        <li><code>PollVote</code> - Vote received on a poll (the same data as the <code>pollVote</code> field of the <code>Message</code> event)</li>
+                    </ul>
+                    
                     <h4>Calls</h4>
                     <ul>
                         <li><code>CallOffer</code> - Call offer</li>
                         <li><code>CallAccept</code> - Call accepted</li>
+                        <li><code>CallReject</code> - Call rejected</li>
                         <li><code>CallTerminate</code> - Call terminated</li>
                         <li><code>CallOfferNotice</code> - Call offer notification</li>
                         <li><code>CallRelayLatency</code> - Call relay latency</li>
@@ -752,8 +815,29 @@
                     </svg>
                 </div>
                 <h2 class="mb-0">Chat</h2>
+            <p>Media downloads use <code>POST /chat/downloadimage</code>, <code>/chat/downloaddocument</code>, <code>/chat/downloadvideo</code>, <code>/chat/downloadaudio</code>, or <code>/chat/downloadsticker</code>. Provide <code>DirectPath</code> or <code>Url</code>; an explicit <code>DirectPath</code> takes precedence. URLs with or without query parameters are supported. Encrypted media requires <code>MediaKey</code>, <code>FileEncSHA256</code>, and <code>FileSHA256</code>. For unencrypted Channel/Newsletter media, omit the key and encrypted hash or pass empty strings. The plaintext <code>FileSHA256</code> is optional and is verified when supplied. Set <code>Mimetype</code> to label the returned base64 data URL.</p>
             </div>
             <p>Endpoints to send messages and manage chat interactions.</p>
+            <div class="endpoint">
+                <h3>Web messaging client</h3>
+                <p>Open <a href="/client/">the Svelte web client</a> for conversations, contacts, groups, paginated history, attachments and voice recording/playback. Sign in with a user token. History must be enabled; incoming messages are polled every 3.5 seconds while visible. Existing webhooks are unchanged. Microphone recording requires HTTPS or localhost and FFmpeg/libopus on the server.</p>
+                <h4><span class="method get">GET</span> /chat/conversations</h4>
+                <p>Lists only the current user's latest stored chat summaries. Optional limit (1–200, default 100) and nonnegative offset. Response data: chats, has_more, next_offset. Stdio: <code>chat.conversations</code>.</p>
+                <h4><span class="method get">GET</span> /chat/messages</h4>
+                <p>Required chat_jid; optional limit (1–100, default 50) and before (next_before from an earlier page). Response data: messages, has_more, next_before. Sorts by timestamp and ID descending. Cursors are scoped to the user and chat; missing/pruned cursors return 404. Both read endpoints return 501 if history is disabled and use no-store responses. Stdio: <code>chat.messages</code>.</p>
+                <h4><span class="method post">POST</span> /chat/send/voice</h4>
+                <p>Multipart fields: Phone, Audio file, optional Id. Converts up to 16 MiB of browser audio to OGG/Opus (up to five minutes, 45-second conversion timeout) and sends a voice note. Returns the normal audio response. Invalid uploads return 400; conversion failures return 422. HTTP-only; stdio clients can use <code>chat.send.audio</code>.</p>
+            </div>
+            <div class="alert alert-info">
+                <strong>Message destinations (Phone):</strong> Send phone digits with country code (an optional leading + is accepted), a full phone JID such as <code>5491155554444@s.whatsapp.net</code>, or a full LID JID such as <code>987654321012345@lid</code>. Use a full <code>@g.us</code> JID for groups where supported; endpoint-specific restrictions still apply. Preserve the full chat JID from incoming events when replying; a LID does not require a known phone number. Bare numeric IDs use cached PN/LID mappings and otherwise fall back to a phone JID; use a full JID if ambiguous. Keep identifiers as strings. Bare values cannot contain internal spaces or punctuation other than a single leading +. Usernames and Cloud API BSUIDs are not supported destinations. These rules also apply to <code>params.Phone</code> in mapped stdio send methods. A successful send response does not confirm delivery; track delivery/read events.
+            </div>
+
+            <div class="endpoint">
+                <h3><span class="method post">POST</span> <span class="path">/chat/send/raw</span></h3>
+                <p>Send a WhatsApp protobuf message as JSON. Experimental: unknown protobuf fields and empty messages are rejected. Internal protocolMessage, senderKeyDistributionMessage, fastRatchetKeySenderKeyDistributionMessage, and deviceSentMessage fields are rejected at any nesting level; use dedicated API operations for edits and revokes. Other recognized protobuf content is passed through without type-specific validation; WhatsApp acceptance and rendering are not guaranteed. Successful sends are saved when history is enabled and publish the standard sent-message event to RabbitMQ when configured.</p>
+                <p>Phone (required destination), Message (required protobuf JSON object), and Id (optional message ID).</p>
+                <p>Stdio: <code>chat.send.raw</code>. A successful response contains Details, Id, and Timestamp.</p>
+            </div>
 
             <div class="endpoint">
                 <h3><span class="method post">POST</span> <span class="path">/chat/send/text</span></h3>
@@ -772,7 +856,7 @@
                         <tr>
                             <td class="required">Phone</td>
                             <td>string</td>
-                            <td>Recipient's phone number (with country code, without "+" or other special characters)</td>
+                            <td>Destination phone digits (optional leading +), full phone JID, LID JID, or group JID where supported; see the destination rules above.</td>
                         </tr>
                         <tr>
                             <td class="required">Body</td>
@@ -832,7 +916,7 @@
                         <tr>
                             <td class="required">Phone</td>
                             <td>string</td>
-                            <td>Recipient's phone number</td>
+                            <td>Destination phone digits or full WhatsApp JID; see the destination rules above.</td>
                         </tr>
                         <tr>
                             <td class="required">Image</td>
@@ -856,6 +940,7 @@
             <div class="endpoint">
                 <h3><span class="method get">GET</span> <span class="path">/chat/history</span></h3>
                 <p>Recover the message history of a specific chat. Returns the messages in reverse chronological order (most recent first).</p>
+                <p>Use <code>chat_jid=index</code> to list only the authenticated user's conversations, keyed by their user ID. Each entry contains <code>chat_jid</code> and <code>last_updated</code>, newest first. Returns an empty object when the user has no stored messages. History must be enabled. Other users' conversation metadata is never included. Stdio: <code>chat.history</code> with <code>chat_jid: "index"</code>.</p>
                 
                 <h4>Parâmetros de Query:</h4>
                 <table class="api-table">
@@ -941,8 +1026,458 @@
                     <strong>Note:</strong> This endpoint requires message history to be enabled on the server. The history is automatically saved for messages sent and received after enabling this feature.
                 </div>
             </div>
+
+<div class="endpoint">
+            <h3>Group mentions and ghost mentions</h3>
+            <p>Text, edit, image, video and document sends accept <code>MentionAll: true</code>. A standalone <code>@everyone</code> in the body or caption also enables mention-all; the visible text stays unchanged. Direct chats are rejected and participant lookup failures abort sending. Explicit <code>ContextInfo.MentionedJID</code> entries work without visible mentions and are deduplicated with detected/group participants.</p>
+            <pre>
+            <code class="language-json">{"Phone":"123@g.us","Body":"Please read this.","MentionAll":true}</code>
+            </pre>
+            </div>
+<div class="endpoint">
+            <h3>
+            <span class="method post">POST</span> <span class="path">/chat/markplayed</span>
+            </h3>
+            <h4>Mark incoming audio as played</h4>
+            <p>Sends played receipts, without playing or verifying media locally. All IDs must belong to the supplied chat and sender. Legacy Chat/Sender JID objects are also accepted.</p>
+            <p>Authenticate with your user <code>token</code> header. Stdio: <code>chat.markplayed</code>.</p>
+            <table class="api-table">
+            <thead>
+            <tr>
+            <th>Parameter</th>
+            <th>Type</th>
+            <th>Notes</th>
+            </tr>
+            </thead>
+            <tbody>
+            <tr>
+            <td>ChatPhone (required)</td>
+            <td>string</td>
+            <td>Individual PN/LID or group JID.</td>
+            </tr>
+            <tr>
+            <td>SenderPhone</td>
+            <td>string</td>
+            <td>Required for groups: original sender PN/LID JID.</td>
+            </tr>
+            <tr>
+            <td>Id (required)</td>
+            <td>array</td>
+            <td>
+            </td>
+            </tr>
+            </tbody>
+            </table>
+            <pre>
+            <code class="language-json">{
+  &quot;ChatPhone&quot;: &quot;123@g.us&quot;,
+  &quot;SenderPhone&quot;: &quot;456@lid&quot;,
+  &quot;Id&quot;: [
+    &quot;MESSAGE_ID&quot;
+  ]
+}</code></pre><p>Returns the standard success/error envelope. Invalid payloads return 400, invalid authentication 401, and session/upstream failures 500. See <a href="/api/#/Chat">Swagger</a> for response schemas.</p></div>
+<div class="endpoint">
+            <h3>
+            <span class="method post">POST</span> <span class="path">/chat/star</span>
+            </h3>
+            <h4>Star or unstar a message</h4>
+            <p>Use the original author and exact message ID. Set Star to false to unstar.</p>
+            <p>Authenticate with your user <code>token</code> header. Stdio: <code>chat.star</code>.</p>
+            <table class="api-table">
+            <thead>
+            <tr>
+            <th>Parameter</th>
+            <th>Type</th>
+            <th>Notes</th>
+            </tr>
+            </thead>
+            <tbody>
+            <tr>
+            <td>Chat (required)</td>
+            <td>string</td>
+            <td>Individual PN/LID or group JID.</td>
+            </tr>
+            <tr>
+            <td>Sender</td>
+            <td>string</td>
+            <td>Required for groups; defaults to Chat for direct conversations.</td>
+            </tr>
+            <tr>
+            <td>Id (required)</td>
+            <td>string</td>
+            <td>
+            </td>
+            </tr>
+            <tr>
+            <td>FromMe (required)</td>
+            <td>boolean</td>
+            <td>Must be explicitly supplied.</td>
+            </tr>
+            <tr>
+            <td>Star (required)</td>
+            <td>boolean</td>
+            <td>Must be explicitly supplied.</td>
+            </tr>
+            </tbody>
+            </table>
+            <pre>
+            <code class="language-json">{
+  &quot;Chat&quot;: &quot;123@g.us&quot;,
+  &quot;Sender&quot;: &quot;456@lid&quot;,
+  &quot;Id&quot;: &quot;MESSAGE_ID&quot;,
+  &quot;FromMe&quot;: false,
+  &quot;Star&quot;: true
+}</code></pre><p>Returns the standard success/error envelope. Invalid payloads return 400, invalid authentication 401, and session/upstream failures 500. See <a href="/api/#/Chat">Swagger</a> for response schemas.</p></div>
+<div class="endpoint">
+            <h3>
+            <span class="method post">POST</span> <span class="path">/chat/pinchat</span>
+            </h3>
+            <h4>Pin or unpin a conversation</h4>
+            <p>Pins a conversation in the chat list; /chat/pin pins an individual message. WhatsApp pin limits apply.</p>
+            <p>Authenticate with your user <code>token</code> header. Stdio: <code>chat.pinchat</code>.</p>
+            <table class="api-table">
+            <thead>
+            <tr>
+            <th>Parameter</th>
+            <th>Type</th>
+            <th>Notes</th>
+            </tr>
+            </thead>
+            <tbody>
+            <tr>
+            <td>Chat (required)</td>
+            <td>string</td>
+            <td>Individual PN/LID or group JID.</td>
+            </tr>
+            <tr>
+            <td>Pin (required)</td>
+            <td>boolean</td>
+            <td>Must be explicitly supplied.</td>
+            </tr>
+            </tbody>
+            </table>
+            <pre>
+            <code class="language-json">{
+  &quot;Chat&quot;: &quot;123@g.us&quot;,
+  &quot;Pin&quot;: true
+}</code></pre><p>Returns the standard success/error envelope. Invalid payloads return 400, invalid authentication 401, and session/upstream failures 500. See <a href="/api/#/Chat">Swagger</a> for response schemas.</p></div>
+<div class="endpoint">
+            <h3>
+            <span class="method post">POST</span> <span class="path">/chat/mute</span>
+            </h3>
+            <h4>Mute or unmute a conversation</h4>
+            <p>Updates WhatsApp conversation settings; does not suppress WuzAPI webhooks.</p>
+            <p>Authenticate with your user <code>token</code> header. Stdio: <code>chat.mute</code>.</p>
+            <table class="api-table">
+            <thead>
+            <tr>
+            <th>Parameter</th>
+            <th>Type</th>
+            <th>Notes</th>
+            </tr>
+            </thead>
+            <tbody>
+            <tr>
+            <td>Chat (required)</td>
+            <td>string</td>
+            <td>Individual PN/LID or group JID.</td>
+            </tr>
+            <tr>
+            <td>Mute (required)</td>
+            <td>boolean</td>
+            <td>Must be explicitly supplied.</td>
+            </tr>
+            <tr>
+            <td>DurationSeconds</td>
+            <td>integer</td>
+            <td>Zero or omitted means indefinitely. Must be zero/omitted when unmuting.</td>
+            </tr>
+            </tbody>
+            </table>
+            <pre>
+            <code class="language-json">{
+  &quot;Chat&quot;: &quot;123@g.us&quot;,
+  &quot;Mute&quot;: true,
+  &quot;DurationSeconds&quot;: 3600
+}</code></pre><p>Returns the standard success/error envelope. Invalid payloads return 400, invalid authentication 401, and session/upstream failures 500. See <a href="/api/#/Chat">Swagger</a> for response schemas.</p></div>
+<div class="endpoint">
+            <h3>
+            <span class="method post">POST</span> <span class="path">/chat/unread</span>
+            </h3>
+            <h4>Set conversation unread flag</h4>
+            <p>False clears the flag. Changes conversation state, not message read receipts; use /chat/markread for receipts.</p>
+            <p>Authenticate with your user <code>token</code> header. Stdio: <code>chat.unread</code>.</p>
+            <table class="api-table">
+            <thead>
+            <tr>
+            <th>Parameter</th>
+            <th>Type</th>
+            <th>Notes</th>
+            </tr>
+            </thead>
+            <tbody>
+            <tr>
+            <td>Chat (required)</td>
+            <td>string</td>
+            <td>Individual PN/LID or group JID.</td>
+            </tr>
+            <tr>
+            <td>Unread (required)</td>
+            <td>boolean</td>
+            <td>Must be explicitly supplied.</td>
+            </tr>
+            </tbody>
+            </table>
+            <pre>
+            <code class="language-json">{
+  &quot;Chat&quot;: &quot;123@g.us&quot;,
+  &quot;Unread&quot;: true
+}</code></pre><p>Returns the standard success/error envelope. Invalid payloads return 400, invalid authentication 401, and session/upstream failures 500. See <a href="/api/#/Chat">Swagger</a> for response schemas.</p></div>
+<div class="endpoint">
+            <h3>
+            <span class="method post">POST</span> <span class="path">/chat/deletechat</span>
+            </h3>
+            <h4>Delete a chat conversation</h4>
+            <p>Deletes a whole conversation through WhatsApp app state, like Delete chat in the phone app, across the account's linked devices. Use /chat/delete to revoke a single message.</p>
+            <p>Authenticate with your user <code>token</code> header. Stdio: <code>chat.deletechat</code>.</p>
+            <p>WhatsApp clients use the last message to decide what the deletion covers; supply its timestamp and key when known. Without them, the range ends at the current time and contains no message key. Messages stored in WuzAPI's local history are not deleted.</p>
+            <table class="api-table">
+            <thead>
+            <tr>
+            <th>Parameter</th>
+            <th>Type</th>
+            <th>Notes</th>
+            </tr>
+            </thead>
+            <tbody>
+            <tr>
+            <td>Chat (required)</td>
+            <td>string</td>
+            <td>Individual PN/LID or group JID.</td>
+            </tr>
+            <tr>
+            <td>DeleteMedia</td>
+            <td>boolean</td>
+            <td>Also delete the chat's media files from the devices. Defaults to false.</td>
+            </tr>
+            <tr>
+            <td>LastMessageTimestamp</td>
+            <td>integer</td>
+            <td>Unix seconds of the chat's last message. Must be positive and no more than 24 hours in the future. Defaults to now.</td>
+            </tr>
+            <tr>
+            <td>LastMessageId</td>
+            <td>string</td>
+            <td>ID of the chat's last message. Requires LastMessageTimestamp and LastMessageFromMe.</td>
+            </tr>
+            <tr>
+            <td>LastMessageFromMe</td>
+            <td>boolean</td>
+            <td>Whether the last message was sent by this account. Requires LastMessageId.</td>
+            </tr>
+            <tr>
+            <td>LastMessageSender</td>
+            <td>string</td>
+            <td>Author's PN/LID JID without a device suffix. Required when the last message was sent by someone else in a group; rejected otherwise.</td>
+            </tr>
+            </tbody>
+            </table>
+            <pre>
+            <code class="language-json">{
+  &quot;Chat&quot;: &quot;5491112345678@s.whatsapp.net&quot;,
+  &quot;DeleteMedia&quot;: false,
+  &quot;LastMessageTimestamp&quot;: 1700000000,
+  &quot;LastMessageId&quot;: &quot;MESSAGE_ID&quot;,
+  &quot;LastMessageFromMe&quot;: false
+}</code></pre><p>Returns the standard success envelope with <code>Details: Updated</code>. Unknown fields and trailing JSON are rejected. Invalid payloads return 400, invalid authentication 401, and session/upstream failures 500. See <a href="/api/#/Chat">Swagger</a> for response schemas.</p></div>
+<div class="endpoint">
+            <h3>
+            <span class="method post">POST</span> <span class="path">/chat/poll/vote</span>
+            </h3>
+            <h4>Vote in a poll or retract a vote</h4>
+            <p>FromMe describes the poll creator. Preserve original PN/LID metadata. Requires the original message secret in this session store; missing secrets abort before sending. Caller enforces available options and selection limit. Failed sends are not automatically replayed.</p>
+            <p>Authenticate with your user <code>token</code> header. Stdio: <code>chat.poll.vote</code>.</p>
+            <table class="api-table">
+            <thead>
+            <tr>
+            <th>Parameter</th>
+            <th>Type</th>
+            <th>Notes</th>
+            </tr>
+            </thead>
+            <tbody>
+            <tr>
+            <td>Chat (required)</td>
+            <td>string</td>
+            <td>Individual PN/LID or group JID.</td>
+            </tr>
+            <tr>
+            <td>Sender (required)</td>
+            <td>string</td>
+            <td>Original poll creator PN/LID JID, required even for direct chats.</td>
+            </tr>
+            <tr>
+            <td>Id (required)</td>
+            <td>string</td>
+            <td>Original poll message ID.</td>
+            </tr>
+            <tr>
+            <td>FromMe (required)</td>
+            <td>boolean</td>
+            <td>Must be explicitly supplied.</td>
+            </tr>
+            <tr>
+            <td>Options (required)</td>
+            <td>array</td>
+            <td>Exact distinct nonblank option names. Empty array retracts the vote; null is invalid.</td>
+            </tr>
+            </tbody>
+            </table>
+            <pre>
+            <code class="language-json">{
+  &quot;Chat&quot;: &quot;123@g.us&quot;,
+  &quot;Sender&quot;: &quot;456@lid&quot;,
+  &quot;Id&quot;: &quot;POLL_MESSAGE_ID&quot;,
+  &quot;FromMe&quot;: false,
+  &quot;Options&quot;: [
+    &quot;Yes&quot;
+  ]
+}</code></pre><p>Returns the standard success/error envelope. Invalid payloads return 400, invalid authentication 401, and session/upstream failures 500. See <a href="/api/#/Chat">Swagger</a> for response schemas.</p></div>
         </section>
 
+        <section id="labels">
+            <h2>Labels</h2>
+            <p>Write operations only; applications manage label IDs. No catalog or list endpoint is provided.</p>
+            <div class="endpoint">
+            <h3>
+            <span class="method post">POST</span> <span class="path">/labels/edit</span>
+            </h3>
+            <h4>Create, edit or delete a label</h4>
+            <p>Deleted=true deletes. Otherwise Name and Color are required. Caller chooses an unused ID for creation. WhatsApp account/client support applies, especially Business accounts. No local catalog or listing is provided.</p>
+            <p>Authenticate with your user <code>token</code> header. Stdio: <code>labels.edit</code>.</p>
+            <table class="api-table">
+            <thead>
+            <tr>
+            <th>Parameter</th>
+            <th>Type</th>
+            <th>Notes</th>
+            </tr>
+            </thead>
+            <tbody>
+            <tr>
+            <td>LabelID (required)</td>
+            <td>string</td>
+            <td>Canonical unsigned 32-bit decimal ID. Caller manages IDs.</td>
+            </tr>
+            <tr>
+            <td>Name</td>
+            <td>string</td>
+            <td>Nonblank; required unless deleting.</td>
+            </tr>
+            <tr>
+            <td>Color</td>
+            <td>integer</td>
+            <td>Required unless deleting.</td>
+            </tr>
+            <tr>
+            <td>Deleted (required)</td>
+            <td>boolean</td>
+            <td>Must be explicitly supplied.</td>
+            </tr>
+            </tbody>
+            </table>
+            <pre>
+            <code class="language-json">{
+  &quot;LabelID&quot;: &quot;7&quot;,
+  &quot;Name&quot;: &quot;Customer&quot;,
+  &quot;Color&quot;: 3,
+  &quot;Deleted&quot;: false
+}</code></pre><p>Returns the standard success/error envelope. Invalid payloads return 400, invalid authentication 401, and session/upstream failures 500. See <a href="/api/#/Labels">Swagger</a> for response schemas.</p></div>
+<div class="endpoint">
+            <h3>
+            <span class="method post">POST</span> <span class="path">/labels/chat</span>
+            </h3>
+            <h4>Assign or remove a chat label</h4>
+            <p>Use Labeled=false to remove. Applications retain label IDs; no local catalog is maintained.</p>
+            <p>Authenticate with your user <code>token</code> header. Stdio: <code>labels.chat</code>.</p>
+            <table class="api-table">
+            <thead>
+            <tr>
+            <th>Parameter</th>
+            <th>Type</th>
+            <th>Notes</th>
+            </tr>
+            </thead>
+            <tbody>
+            <tr>
+            <td>Chat (required)</td>
+            <td>string</td>
+            <td>Individual PN/LID or group JID.</td>
+            </tr>
+            <tr>
+            <td>LabelID (required)</td>
+            <td>string</td>
+            <td>Canonical unsigned 32-bit decimal ID. Caller manages IDs.</td>
+            </tr>
+            <tr>
+            <td>Labeled (required)</td>
+            <td>boolean</td>
+            <td>Must be explicitly supplied.</td>
+            </tr>
+            </tbody>
+            </table>
+            <pre>
+            <code class="language-json">{
+  &quot;Chat&quot;: &quot;123@g.us&quot;,
+  &quot;LabelID&quot;: &quot;7&quot;,
+  &quot;Labeled&quot;: true
+}</code></pre><p>Returns the standard success/error envelope. Invalid payloads return 400, invalid authentication 401, and session/upstream failures 500. See <a href="/api/#/Labels">Swagger</a> for response schemas.</p></div>
+<div class="endpoint">
+            <h3>
+            <span class="method post">POST</span> <span class="path">/labels/message</span>
+            </h3>
+            <h4>Assign or remove a message label</h4>
+            <p>Uses the original message ID. Labeled=false removes the association. No local catalog is maintained.</p>
+            <p>Authenticate with your user <code>token</code> header. Stdio: <code>labels.message</code>.</p>
+            <table class="api-table">
+            <thead>
+            <tr>
+            <th>Parameter</th>
+            <th>Type</th>
+            <th>Notes</th>
+            </tr>
+            </thead>
+            <tbody>
+            <tr>
+            <td>Chat (required)</td>
+            <td>string</td>
+            <td>Individual PN/LID or group JID.</td>
+            </tr>
+            <tr>
+            <td>LabelID (required)</td>
+            <td>string</td>
+            <td>Canonical unsigned 32-bit decimal ID. Caller manages IDs.</td>
+            </tr>
+            <tr>
+            <td>Id (required)</td>
+            <td>string</td>
+            <td>
+            </td>
+            </tr>
+            <tr>
+            <td>Labeled (required)</td>
+            <td>boolean</td>
+            <td>Must be explicitly supplied.</td>
+            </tr>
+            </tbody>
+            </table>
+            <pre>
+            <code class="language-json">{
+  &quot;Chat&quot;: &quot;123@g.us&quot;,
+  &quot;LabelID&quot;: &quot;7&quot;,
+  &quot;Id&quot;: &quot;MESSAGE_ID&quot;,
+  &quot;Labeled&quot;: true
+}</code></pre><p>Returns the standard success/error envelope. Invalid payloads return 400, invalid authentication 401, and session/upstream failures 500. See <a href="/api/#/Labels">Swagger</a> for response schemas.</p></div></section>
         <section id="user">
             <div class="section-title">
                 <div class="section-icon">
@@ -952,6 +1487,7 @@
                 </div>
                 <h2 class="mb-0">User</h2>
             </div>
+            <p>With <code>WUZAPI_SKIP_CONTACTS=true</code> or <code>-skipcontacts</code>, <code>GET /user/contacts</code> returns an empty contact map. Existing rows are retained. Status broadcasts to all contacts or a contact-exclusion list cannot resolve recipients from that discarded address book and may reach only the linked account; keep contact storage enabled for those audiences. Live message names and external event delivery are not redacted by this option.</p>
             <p>Endpoints to get information about users and manage presence.</p>
 
             <div class="endpoint">
@@ -1003,6 +1539,34 @@
   "success": true
 }</code></pre>
             </div>
+
+<div class="endpoint">
+            <h3>
+            <span class="method post">POST</span> <span class="path">/user/business-profile</span>
+            </h3>
+            <h4>Look up a business profile</h4>
+            <p>Uses the authenticated user session. Returned profile fields may be empty. No local cache. A nil result returns 404; upstream errors, including unavailable profiles, return 500.</p>
+            <p>Authenticate with your user <code>token</code> header. Stdio: <code>user.business-profile</code>.</p>
+            <table class="api-table">
+            <thead>
+            <tr>
+            <th>Parameter</th>
+            <th>Type</th>
+            <th>Notes</th>
+            </tr>
+            </thead>
+            <tbody>
+            <tr>
+            <td>Phone (required)</td>
+            <td>string</td>
+            <td>International phone without +, PN JID, or LID JID. Groups/channels are rejected.</td>
+            </tr>
+            </tbody>
+            </table>
+            <pre>
+            <code class="language-json">{
+  &quot;Phone&quot;: &quot;5491112345678&quot;
+}</code></pre><p>Returns the standard success/error envelope. Invalid payloads return 400, invalid authentication 401, and session/upstream failures 500. See <a href="/api/#/User">Swagger</a> for response schemas.</p></div>
         </section>
 
         <section id="group">
@@ -1141,6 +1705,7 @@
                 <h2 class="mb-0">Admin</h2>
             </div>
             <p>Administrative endpoints to manage users and instances.</p>
+            <p>User tokens must be nonblank and unique. Creation and nonempty token edits trim surrounding whitespace. Conflicting concurrent creation or token edits return <code>409</code>; rejected edits do not apply other fields. <code>PUT /admin/users/{id}</code> can rotate a token and immediately invalidates the previous cached credential. User authentication rejects empty and whitespace-only tokens, including legacy cached entries. Migration 18 stops startup if existing tokens are duplicated and reports affected user IDs without changing credentials; assign distinct tokens before retrying the upgrade.</p>
 
             <div class="endpoint">
                 <h3><span class="method get">GET</span> <span class="path">/admin/users</span></h3>
@@ -1183,6 +1748,21 @@
   "success": true
 }</code></pre>
             </div>
+            <div class="endpoint">
+                <h3><span class="method delete">DELETE</span> <span class="path">/admin/users/{id}/preserve-devices</span></h3>
+                <p>Administrative recovery for ambiguous device ownership. Requires the admin token in the <code>Authorization</code> header and no request body. Explicitly removes the instance, history, memory state and local/S3 files while preserving every WhatsApp device credential. No remote logout is performed; devices remain linked to the phone. File cleanup is best effort.</p>
+                <p><code>DELETE /admin/users/{id}</code> only removes the user row. <code>DELETE /admin/users/{id}/full</code> also attempts logout and safely removes identified device credentials. If full deletion returns <code>409</code> with <code>error_code: ambiguous_device_ownership</code>, the dashboard offers a second confirmation to delete while preserving devices. Other errors do not enable recovery.</p>
+                <h4>Example request:</h4>
+                <pre><code class="language-bash">curl -X DELETE -H 'Authorization: ADMIN_TOKEN' \
+  http://localhost:8080/admin/users/INSTANCE_ID/preserve-devices</code></pre>
+                <h4>Response (200):</h4>
+                <pre><code class="language-json">{"code":200,"success":true,"data":{"id":"INSTANCE_ID","name":"example","jid":"","devices_preserved":true},"details":"user instance removed; WhatsApp credentials preserved and devices remain linked to the phone"}</code></pre>
+                <p>Errors: <code>401</code> invalid admin token; <code>404</code> unknown user; <code>409</code> session shutdown timeout or deletion already in progress (user retained); <code>500</code> database failure. No prior failed deletion is required.</p>
+                <h4>Stdio equivalent:</h4>
+                <pre><code class="language-json">{"jsonrpc":"2.0","id":"recovery-1","method":"admin.users.delete.preserve_devices","params":{"userId":"INSTANCE_ID","adminToken":"ADMIN_TOKEN"}}</code></pre>
+                <p>To use the number again, create a new instance and pair it again. Cleanup of orphaned credentials is separate; this operation never chooses among candidate devices.</p>
+            </div>
+
         </section>
 
         <section id="s3-config">

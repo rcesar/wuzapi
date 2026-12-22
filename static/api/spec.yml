@@ -1,7 +1,7 @@
 openapi: 3.0.0
 info:
   title: WUZAPI
-  description: "WUZAPI implements a multi user and multi device REST API for WhatsApp.\n\n<h2>Authentication</h2><ul><li>Standard Endpoints: Include the token header with a valid user token (matches tokens stored in the users database table).</li><li>Admin Endpoints: Use the Authorization header with the admin token (set in .env as WUZAPI_ADMIN_TOKEN).</li></ul><h2>Admin Setup:</h2>You can manage users and do some tests by using the builtin dashboard [here](/dashboard).<h3>Add a Sample User via API</h3>Run this command to create a test user:<pre><code>curl -X POST http://localhost:8080/admin/users \\ \n-H \"Authorization: $WUZAPI_ADMIN_TOKEN\" \\ \n-H \"Content-Type: application/json\" \\ \n-d '{\"name\": \"John\", \"token\": \"Z1234ABCCXD\"}' </code> </pre>\n\n<h2>Webhook Configuration</h2>To receive WhatsApp messages:<ul><li>Host your own server (to process incoming messages).</li><li>Set its URL as the webhook via the [webhook](#Webhook) API call.</li></ul><h2>Phone number format:</h2><ul><li>Required: Country code (e.g. <b>5491155553934</b> for Argentina</li><li>Do not prefix with a plus sign (+), as natively whatsapp requires no plus sign prefix.</li></ul>"
+  description: "WUZAPI implements a multi user and multi device REST API for WhatsApp.\n\n<h2>Authentication</h2><ul><li>Standard Endpoints: Include the token header with a valid user token (matches tokens stored in the users database table).</li><li>Admin Endpoints: Use the Authorization header with the admin token (set in .env as WUZAPI_ADMIN_TOKEN).</li></ul><h2>Admin Setup:</h2>You can manage users and do some tests by using the builtin dashboard [here](/dashboard).<h3>Add a Sample User via API</h3>Run this command to create a test user:<pre><code>curl -X POST http://localhost:8080/admin/users \\ \n-H \"Authorization: $WUZAPI_ADMIN_TOKEN\" \\ \n-H \"Content-Type: application/json\" \\ \n-d '{\"name\": \"John\", \"token\": \"Z1234ABCCXD\"}' </code> </pre>\n\n<h2>Webhook Configuration</h2>To receive WhatsApp messages:<ul><li>Host your own server (to process incoming messages).</li><li>Set its URL as the webhook via the [webhook](#Webhook) API call.</li></ul><h2>Message destinations (Phone):</h2><ul><li>Accepts international phone digits (optional leading +), full phone JIDs (@s.whatsapp.net), LID JIDs (@lid), and group JIDs (@g.us) where the endpoint supports groups. Keep identifiers as strings and preserve the full chat JID when replying.</li><li>Bare numeric IDs use cached PN/LID mappings; unknown values retain the phone-number fallback. Use a full JID if ambiguous. Bare numbers cannot contain internal spaces or punctuation other than a single leading +.</li><li>Usernames and Cloud API BSUIDs are not supported destinations. The same rules apply to params.Phone in mapped stdio send methods. Endpoint-specific restrictions still apply.</li><li>A successful send response does not confirm delivery; track delivery/read events.</li></ul>"
   version: '3.0.0'
   termsOfService: ''
    
@@ -13,6 +13,100 @@ servers:
     description: Current host
 
 paths:
+  /chat/conversations:
+    get:
+      tags: [Chat]
+      summary: List the current user's stored conversations
+      description: Tenant-scoped latest-message summaries. Requires enabled history (501 otherwise). No-store response. Also available in stdio as chat.conversations.
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - in: query
+          name: limit
+          schema: {type: integer, minimum: 1, maximum: 200, default: 100}
+        - in: query
+          name: offset
+          schema: {type: integer, minimum: 0, default: 0}
+      responses:
+        '200':
+          description: data contains chats, has_more and next_offset. Each chat has chat_jid, message_id, sender_jid, timestamp, message_type and text_content.
+        '400':
+          description: Invalid pagination
+        '401':
+          description: Invalid user token
+        '501':
+          description: History disabled
+  /chat/messages:
+    get:
+      tags: [Chat]
+      summary: Read a cursor-paginated page of stored messages
+      description: Tenant-scoped history sorted by timestamp and row ID descending. Does not request phone-side history recovery. Also available in stdio as chat.messages. No-store response.
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - in: query
+          name: chat_jid
+          required: true
+          schema: {type: string, example: '777@lid'}
+        - in: query
+          name: limit
+          schema: {type: integer, minimum: 1, maximum: 100, default: 50}
+        - in: query
+          name: before
+          description: next_before from the previous page; must belong to the current user and chat. Omit for newest messages.
+          schema: {type: integer, minimum: 1}
+      responses:
+        '200':
+          description: data contains messages (existing history format), has_more and next_before.
+        '400':
+          description: Invalid pagination or missing chat_jid
+        '401':
+          description: Invalid user token
+        '404':
+          description: Missing or pruned pagination anchor; refresh the chat
+        '501':
+          description: History disabled
+  /chat/send/voice:
+    post:
+      tags: [Chat]
+      summary: Convert and send a browser voice recording
+      description: HTTP-only multipart upload. Requires FFmpeg with libopus. Input is limited to 16 MiB; output is OGG/Opus, mono 48 kHz at 24 kbit/s, capped at five minutes. Conversion times out after 45 seconds. Existing JSON audio and stdio audio methods are unchanged.
+      security:
+        - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [Phone, Audio]
+              properties:
+                Phone:
+                  type: string
+                  description: Destination phone digits or full WhatsApp JID, including @lid and supported group JIDs.
+                  example: '777@lid'
+                Audio:
+                  type: string
+                  format: binary
+                Seconds:
+                  type: integer
+                  minimum: 0
+                  maximum: 300
+                  description: Optional duration metadata for the recording
+                Id:
+                  type: string
+                  description: Optional message ID
+      responses:
+        '200':
+          description: Normal audio response with Details, Timestamp and Id in data
+        '400':
+          description: Invalid destination or malformed/oversized recording
+        '401':
+          description: Invalid user token
+        '422':
+          description: Audio conversion failed or FFmpeg/libopus unavailable
+        '500':
+          description: Session or send failure
   /health:
     get:
       tags:
@@ -106,7 +200,7 @@ paths:
       tags:
         - Admin
       summary: Create a new user
-      description: Add a new user to the database.
+      description: Add a new user to the database. Tokens are trimmed, must be nonblank and are unique across users, including concurrent create and edit requests.
       security:
         - AdminAuth: []
       requestBody:
@@ -144,6 +238,10 @@ paths:
                     media_delivery: "both"
                     retention_days: 30
                   history: 0
+        '400':
+          description: Invalid payload or empty/whitespace-only token.
+        '409':
+          description: Token already belongs to another user; the user was not created.
   /admin/users/{id}:
     get:
       tags:
@@ -167,6 +265,48 @@ paths:
             application/json:
               schema:
                 example: { "code": 200, "data": [ { "connected": true, "events": "All", "expiration": 0, "id": "bec45bb93cbd24cbec32941ec3c93a12", "jid": "5491155551122:12@s.whatsapp.net", "loggedIn": true, "name": "Some User", "proxy_url": "", "qrcode": "", "token": "d030sl9aDL39sl3075zz", "webhook": "https://some.domain/webhook" } ], "success": true }
+    put:
+      tags:
+        - Admin
+      summary: Edit a user
+      description: >-
+        Applies a partial update. Omit token to retain it. Nonempty token values
+        are trimmed and whitespace-only values are rejected. Token uniqueness
+        is enforced by the database across concurrent creates and edits. A
+        rejected duplicate-token edit applies none of the other fields.
+        Successful token rotation invalidates the previous cached credential.
+      security:
+        - AdminAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                token:
+                  type: string
+                  description: New unique token, or omit to keep the current token.
+                name:
+                  type: string
+              additionalProperties: true
+      responses:
+        '200':
+          description: User updated.
+        '400':
+          description: Invalid payload, whitespace-only token, or no fields to update.
+        '404':
+          description: User not found.
+        '409':
+          description: Token belongs to another user; no fields were changed.
+        '500':
+          description: Database or internal failure.
     delete:
       tags:
         - Admin
@@ -194,7 +334,7 @@ paths:
       tags:
         - Admin
       summary: Delete a user from DB and S3, logout and disconnect from whatsapp and clear it up from memory
-      description: Deletes a user by their ID, including login out, disconnect and memory cleanup Also removes all user files from S3.
+      description: Stops the session, attempts remote logout, deletes safely identified credentials, and removes the user, history, memory state and local/S3 files. Ambiguous ownership returns 409 and retains the user and devices. File cleanup is best effort.
       security:
         - AdminAuth: []
       parameters:
@@ -212,6 +352,197 @@ paths:
             application/json:
               schema:
                 example: {"code":200,"data":{"id":"4e4942c7dee1deef99ab8fd9f7350de5","jid":"","name":"mariano"},"details":"User instance removed completely","success":true}
+        409:
+          description: Ambiguous device ownership or session shutdown/deletion conflict. Only ambiguous_device_ownership enables dashboard recovery.
+          content:
+            application/json:
+              schema:
+                example: {"code":409,"success":false,"error_code":"ambiguous_device_ownership","error":"could not safely remove device credentials; user retained"}
+  /admin/users/{id}/preserve-devices:
+    delete:
+      tags:
+        - Admin
+      summary: Delete an instance while preserving all WhatsApp device credentials
+      description: |
+        Explicitly opts into preserving credentials. Stops the session without remote logout,
+        removes the user and history atomically, and cleans up memory and local/S3 files.
+        Never resolves, deletes or reassigns WhatsApp devices. Devices remain linked to the phone.
+        File cleanup is best effort. Orphaned credentials require separate cleanup.
+        A previous failed full deletion is not required. No request body is needed.
+        Stdio method admin.users.delete.preserve_devices accepts userId and adminToken.
+      security:
+        - AdminAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+          description: ID of the instance to remove
+      responses:
+        200:
+          description: Instance removed; all device credentials preserved
+          content:
+            application/json:
+              schema:
+                example: {"code":200,"success":true,"data":{"id":"INSTANCE_ID","name":"example","jid":"","devices_preserved":true},"details":"user instance removed; WhatsApp credentials preserved and devices remain linked to the phone"}
+        401:
+          description: Invalid or missing admin token
+        404:
+          description: User not found
+        409:
+          description: Session is still stopping or a deletion is already in progress; user retained
+        500:
+          description: Database error
+  /admin/proxy-pool:
+    get:
+      tags:
+        - Admin
+      summary: List proxy pool
+      description: Lists the proxies in the pool with their current number of assigned sessions. Proxy passwords are masked.
+      security:
+        - AdminAuth: []
+      responses:
+        200:
+          description: Proxy pool entries
+          content:
+            application/json:
+              schema:
+                example: {"code":200,"data":[{"id":"8b1171837e3035ecbe793409fb58baf2","label":"residential-1","proxy_url":"socks5://user:xxxxx@203.0.113.10:1080","max_devices":2,"enabled":true,"assigned_count":1}],"success":true}
+    post:
+      tags:
+        - Admin
+      summary: Add proxy to pool
+      description: |
+        Adds a proxy to the pool. Sessions that connect without a proxy are assigned the least-loaded enabled pool proxy with free capacity, and keep it on later connects.
+        If the pool has enabled proxies but all are full, /session/connect returns 503, or connects without a proxy when WUZAPI_PROXY_POOL_FALLBACK=direct.
+      security:
+        - AdminAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                label:
+                  type: string
+                  example: residential-1
+                proxy_url:
+                  type: string
+                  description: Proxy URL in format "http://host:port" or "socks5://user:pass@host:port"
+                  example: socks5://user:pass@203.0.113.10:1080
+                max_devices:
+                  type: integer
+                  description: Maximum number of sessions assigned to this proxy (default 1)
+                  example: 2
+                enabled:
+                  type: boolean
+                  description: Whether new sessions may be assigned to this proxy (default true)
+                  example: true
+              required:
+                - proxy_url
+      responses:
+        201:
+          description: Proxy added
+          content:
+            application/json:
+              schema:
+                example: {"code":201,"data":{"id":"8b1171837e3035ecbe793409fb58baf2","label":"residential-1","proxy_url":"socks5://user:xxxxx@203.0.113.10:1080","max_devices":2,"enabled":true,"assigned_count":0},"success":true}
+        409:
+          description: proxy_url already exists in the pool
+  /admin/proxy-pool/{id}:
+    put:
+      tags:
+        - Admin
+      summary: Edit proxy in pool
+      description: |
+        Updates a pool entry. All fields are optional. Disabling stops new assignments but keeps existing ones.
+        max_devices cannot be lower than the current assigned_count. Changing proxy_url also updates the sessions assigned to the entry.
+      security:
+        - AdminAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            example: 8b1171837e3035ecbe793409fb58baf2
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                label:
+                  type: string
+                proxy_url:
+                  type: string
+                max_devices:
+                  type: integer
+                enabled:
+                  type: boolean
+            example: {"max_devices":3,"enabled":false}
+      responses:
+        200:
+          description: Proxy updated
+        404:
+          description: Proxy pool entry not found
+        409:
+          description: Duplicate proxy_url, or max_devices lower than the assigned count
+    delete:
+      tags:
+        - Admin
+      summary: Delete proxy from pool
+      description: Deletes a pool entry. Returns 409 while sessions are still assigned to it.
+      security:
+        - AdminAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            example: 8b1171837e3035ecbe793409fb58baf2
+      responses:
+        200:
+          description: Proxy deleted
+          content:
+            application/json:
+              schema:
+                example: {"code":200,"data":{"id":"8b1171837e3035ecbe793409fb58baf2"},"details":"proxy pool entry deleted successfully","success":true}
+        404:
+          description: Proxy pool entry not found
+        409:
+          description: Proxy is still assigned to sessions
+  /admin/users/{id}/proxy-pool/release:
+    post:
+      tags:
+        - Admin
+      summary: Release a user's pool proxy
+      description: Frees the pool slot held by a disconnected session and clears its proxy. Returns 409 while the session is starting, pairing, reconnecting, or shutting down; disconnect and wait for shutdown first. On its next connect the session is assigned a pool proxy again.
+      security:
+        - AdminAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: ID of the user
+          schema:
+            type: string
+            example: 4e4942c7dee1deef99ab8fd9f7350de5
+      responses:
+        200:
+          description: Assignment released
+          content:
+            application/json:
+              schema:
+                example: {"code":200,"data":{"id":"4e4942c7dee1deef99ab8fd9f7350de5","proxy_pool_id":"8b1171837e3035ecbe793409fb58baf2"},"details":"proxy pool assignment released","success":true}
+        400:
+          description: User has no proxy assigned from the pool
+        409:
+          description: Session is active or its proxy assignment changed concurrently
   /newsletter/list:
     get:
       tags:
@@ -341,11 +672,34 @@ paths:
         The following _webhook_ endpoints are used to get or set the webhook that will be called whenever a message or event is received. Available event types are:
 
         * Message
+        * Archive
+        * Pin
+        * Mute
+        * Star
+        * DeleteChat
+        * ClearChat
+        * MarkChatAsRead
+        * DeleteForMe
+        * Contact
+        * PushName
+        * BusinessName
+        * LabelEdit
+        * LabelAssociationChat
+        * LabelAssociationMessage
+        * PollVote
+        * CallReject
+        * SendMessage (sent through the API; payload has "source": "api")
         * ReadReceipt
         * Presence
         * HistorySync
         * ChatPresence
         * All (subscribes to all event types)
+
+        Chat/contact change events marked FromFullSync are excluded. All includes
+        the new event types. Group-scoped changes respect WUZAPI_IGNORE_GROUP_EVENTS.
+        With WUZAPI_SKIP_CONTACTS, PushName and BusinessName are normally absent;
+        live Contact/settings events may still be delivered. Forwarding a deletion
+        or clear event does not itself remove WuzAPI local message history.
       security:
         - ApiKeyAuth: []
       responses:
@@ -368,11 +722,34 @@ paths:
         The following _webhook_ endpoints are used to get or set the webhook that will be called whenever a message or event is received. Available event types are:
 
         * Message
+        * Archive
+        * Pin
+        * Mute
+        * Star
+        * DeleteChat
+        * ClearChat
+        * MarkChatAsRead
+        * DeleteForMe
+        * Contact
+        * PushName
+        * BusinessName
+        * LabelEdit
+        * LabelAssociationChat
+        * LabelAssociationMessage
+        * PollVote
+        * CallReject
+        * SendMessage (sent through the API; payload has "source": "api")
         * ReadReceipt
         * Presence
         * HistorySync
         * ChatPresence
         * All (subscribes to all event types)
+
+        Chat/contact change events marked FromFullSync are excluded. All includes
+        the new event types. Group-scoped changes respect WUZAPI_IGNORE_GROUP_EVENTS.
+        With WUZAPI_SKIP_CONTACTS, PushName and BusinessName are normally absent;
+        live Contact/settings events may still be delivered. Forwarding a deletion
+        or clear event does not itself remove WuzAPI local message history.
       security:
         - ApiKeyAuth: []
       requestBody:
@@ -414,11 +791,34 @@ paths:
         The following _webhook_ endpoints are used to get or set the webhook that will be called whenever a message or event is received. Available event types are:
 
         * Message
+        * Archive
+        * Pin
+        * Mute
+        * Star
+        * DeleteChat
+        * ClearChat
+        * MarkChatAsRead
+        * DeleteForMe
+        * Contact
+        * PushName
+        * BusinessName
+        * LabelEdit
+        * LabelAssociationChat
+        * LabelAssociationMessage
+        * PollVote
+        * CallReject
+        * SendMessage (sent through the API; payload has "source": "api")
         * ReadReceipt
         * Presence
         * HistorySync
         * ChatPresence
         * All (subscribes to all event types)
+
+        Chat/contact change events marked FromFullSync are excluded. All includes
+        the new event types. Group-scoped changes respect WUZAPI_IGNORE_GROUP_EVENTS.
+        With WUZAPI_SKIP_CONTACTS, PushName and BusinessName are normally absent;
+        live Contact/settings events may still be delivered. Forwarding a deletion
+        or clear event does not itself remove WuzAPI local message history.
       security:
         - ApiKeyAuth: []
       requestBody:
@@ -439,7 +839,7 @@ paths:
       tags:
         - Session 
       summary: connects to WhatsApp servers
-      description: "Initiates connection to WhatsApp servers.\n\nIf there is no previous session created, it will generate a QR code that can be retrieved via the [qr](#/Session/get_session_qr) API call. Alternatively, the device may initiate passkey pairing instead of QR — in that case, a PasskeyRequest webhook will be sent with the challenge data.\n\nIf the optional Subscribe is supplied it will limit webhooks to the specified event types: Message,ReadReceipt,Presence,HistorySync,ChatPresence.\n\nIf no Subscribe is supplied it will subscribe to All events.\n\nIf Immediate is set to false, the action will wait for 10 seconds to retrieve actual connection status from whatsapp, otherwise it will return immediatly.\n\nWhen setting Immediate to true you should check for actual connection status after a few seconds via the [status](#/Session/get_session_status) API call as your connection might fail if the session was closed from another device."
+      description: "Initiates connection to WhatsApp servers.\n\nIf there is no previous session created, it will generate a QR code that can be retrieved via the [qr](#/Session/get_session_qr) API call. Alternatively, the device may initiate passkey pairing instead of QR — in that case, a PasskeyRequest webhook will be sent with the challenge data.\n\nIf the optional Subscribe is supplied it will limit webhooks to the specified event types: Message,ReadReceipt,Presence,HistorySync,ChatPresence.\n\nIf no Subscribe is supplied it will subscribe to All events.\n\nIf Immediate is set to false, the action will wait for 10 seconds to retrieve actual connection status from whatsapp, otherwise it will return immediatly.\n\nWhen setting Immediate to true you should check for actual connection status after a few seconds via the [status](#/Session/get_session_status) API call as your connection might fail if the session was closed from another device.\n\nIf the session has no proxy and the admin proxy pool is in use, a pool proxy is assigned before connecting."
       security:
         - ApiKeyAuth: []
       requestBody:
@@ -457,6 +857,8 @@ paths:
             application/json:
               schema:
                 example: { "code": 200, "data": { "details": "Connected!", "events": "Message", "jid": "5491155555555.0:53@s.whatsapp.net", "webhook": "https://some.site/webhook?request=parameter" }, "success": true }
+        503:
+          description: Every enabled proxy in the admin proxy pool is at max_devices capacity (not returned when WUZAPI_PROXY_POOL_FALLBACK=direct)
   /session/disconnect:
     post:
       tags:
@@ -500,7 +902,7 @@ paths:
       tags:
         - Session 
       summary: Gets connection and session status
-      description: Gets status from connection, including websocket connection and logged in status (session)
+      description: "Gets status from connection, including websocket connection and logged in status (session). While waiting for staged startup connect, also includes startupPending (true) and startupConnectAt (an RFC3339 estimate); both fields are absent otherwise."
       security:
         - ApiKeyAuth: []
       responses:
@@ -509,7 +911,7 @@ paths:
           content:
             application/json:
               schema:
-                example: { "code": 200, "data": { "Connected": true, "LoggedIn": true }, "success": true }
+                example: { "code": 200, "data": { "connected": true, "loggedIn": true }, "success": true }
   /session/pairphone:
     post:
       tags:
@@ -879,6 +1281,65 @@ paths:
           description: Bad request or session not connected
         '500':
           description: Internal server error
+  /session/appstate/reset:
+    post:
+      tags:
+        - Session
+      summary: Reset app state collections (logs out all linked devices)
+      description: 'Last resort for app state collections whose server snapshot never
+        verifies (for example mismatching LTHash) and that the primary device does not
+        repair when asked for a fresh copy, so every write to them (archive, pin, mute,
+        unread, labels) fails with 409 conflict. Sends a fatal app state exception
+        notification to the primary device, which resets those collections and logs
+        out every linked device of the account, including this session; each one must
+        be linked again. Never sent automatically. Requires a connected, logged-in
+        session. Stdio method: session.appstate.reset. Unknown fields and trailing
+        JSON are rejected.'
+      security:
+        - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                Collections:
+                  type: array
+                  minItems: 1
+                  description: Collections to reset. Duplicates are ignored.
+                  items:
+                    type: string
+                    enum:
+                      - critical_block
+                      - critical_unblock_low
+                      - regular_high
+                      - regular
+                      - regular_low
+                Confirm:
+                  type: boolean
+                  description: Must be true, acknowledging that every linked device will be logged out.
+              required:
+                - Collections
+                - Confirm
+              additionalProperties: false
+            example:
+              Collections:
+                - regular_low
+              Confirm: true
+      responses:
+        '200':
+          description: Reset requested. The primary device answers by logging out the linked devices; there is no other response.
+          content:
+            application/json:
+              schema:
+                example: { "code": 200, "data": { "Details": "App state reset requested; the primary device will log out all linked devices", "Id": "3EB0C767D0D1A6F4FD29", "Collections": ["regular_low"] }, "success": true }
+        '400':
+          description: Invalid payload, missing or unknown collection, or Confirm not true.
+        '401':
+          description: Missing or invalid user token.
+        '500':
+          description: No session, not logged in, not connected, or sending failed.
   /session/hmac/config:
     post:
       tags:
@@ -1043,7 +1504,12 @@ paths:
       tags:
         - User
       summary: Gets all contacts for the account
-      description: Gets complete list of contacts for the connected account
+      description: >-
+        Gets the contact map for the connected account. Returns an empty map
+        when WUZAPI_SKIP_CONTACTS=true or -skipcontacts is enabled; existing
+        stored rows are not deleted. With this option, status broadcasts using
+        all-contacts or contact-exclusion privacy cannot resolve recipients from
+        the discarded address book and can reach only the linked account.
       security:
         - ApiKeyAuth: []
       responses:
@@ -1269,12 +1735,37 @@ paths:
             application/json:
               schema:
                 example: {"code":200,"data":{"Details":"Sent","Id":"3EB06F9067F80BAB89FF","Timestamp":"2022-05-10T12:49:08-03:00"},"success":true}
+  /chat/send/raw:
+    post:
+      tags: [Chat]
+      summary: Send Raw Message
+      description: "Send a WhatsApp protobuf message as JSON. Experimental: unknown protobuf fields and empty messages are rejected. Internal protocolMessage, senderKeyDistributionMessage, fastRatchetKeySenderKeyDistributionMessage, and deviceSentMessage fields are rejected at any nesting level; use dedicated API operations for edits and revokes. Other recognized protobuf content is passed through without type-specific validation; WhatsApp acceptance and rendering are not guaranteed. Successful sends are saved when history is enabled and publish the standard sent-message event to RabbitMQ when configured."
+      security:
+        - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                Phone: {type: string, description: Destination JID or phone digits}
+                Message: {type: object, description: WhatsApp Message protobuf JSON}
+                Id: {type: string, description: Optional message ID}
+              required: [Phone, Message]
+      responses:
+        200:
+          description: Message sent; returns Details, Id, and Timestamp
+        400:
+          description: Invalid request
+        500:
+          description: Session or send failure
   /chat/send/text:
     post:
       tags:
         - Chat 
       summary: Sends a text message
-      description: Sends a text message. Phone and Body are mandatory. If no Id is supplied, a random one will be generated. ContextInfo is optional and used when repyling to some message. StanzaId is the message id we are replying to and participant who wrote that message. If sending a new message, ContextInfo can be ommited altogether.
+      description: Sends a text message. Phone and Body are mandatory. If no Id is supplied, a random one will be generated. ContextInfo is optional and used when repyling to some message. StanzaId is the message id we are replying to and participant who wrote that message. If sending a new message, ContextInfo can be ommited altogether. MentionAll=true or a standalone @everyone mentions all group members; visible text is preserved. Explicit ContextInfo.MentionedJID supports ghost mentions.
       security:
         - ApiKeyAuth: []
       requestBody:
@@ -1296,7 +1787,7 @@ paths:
       tags:
         - Chat
       summary: Edits a previously sent message
-      description: Edits a message already sent by the same user. Provide the message ID and new content.
+      description: Edits a message already sent by the same user. Provide the message ID and new content. MentionAll=true or a standalone @everyone mentions all group members; visible text is preserved. Explicit ContextInfo.MentionedJID supports ghost mentions.
       security:
         - ApiKeyAuth: []
       requestBody:
@@ -1306,6 +1797,10 @@ paths:
             schema:
               type: object
               properties:
+                MentionAll:
+                  type: boolean
+                  default: false
+                  description: Mention all current group participants without visible phone numbers. A standalone @everyone also enables this; text is preserved. Direct chats are rejected and participant lookup failures abort sending.
                 Id:
                   type: string
                   description: The ID of the message to edit
@@ -1482,7 +1977,7 @@ paths:
       tags:
         - Chat 
       summary: Sends an image/picture message
-      description: Sends an image message (must be base64 encoded in image/png or image/jpeg formats)
+      description: Sends an image message (must be base64 encoded in image/png or image/jpeg formats) MentionAll=true or a standalone @everyone mentions all group members; visible text is preserved. Explicit ContextInfo.MentionedJID supports ghost mentions.
       security:
         - ApiKeyAuth: []
       requestBody:
@@ -1526,7 +2021,7 @@ paths:
       tags:
         - Chat 
       summary: Sends a document message
-      description: Sends any document (must be base64 encoded using application/octet-stream mime)
+      description: Sends any document (must be base64 encoded using application/octet-stream mime) MentionAll=true or a standalone @everyone mentions all group members; visible text is preserved. Explicit ContextInfo.MentionedJID supports ghost mentions.
       security:
         - ApiKeyAuth: []
       requestBody:
@@ -1543,34 +2038,12 @@ paths:
             application/json:
               schema:
                 example: {"code":200,"data":{"Details":"Sent","Id":"90B2F8B13FAC8A9CF6B06E99C7834DC5","Timestamp":"2022-04-20T12:49:08-03:00"},"success":true}
-  /chat/send/template:
-    post:
-      tags:
-        - Chat 
-      summary: Sends a template message 
-      description: Sends a template message, that can contain quick reply buttons, url buttons and call buttons
-      security:
-        - ApiKeyAuth: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/definitions/MessageTemplate'
-
-      responses:
-        200:
-          description: Response
-          content:
-            application/json:
-              schema:
-                example: {"code":200,"data":{"Details":"Sent","Id":"90B2F8B13FAC8A9CF6B06E99C7834DC5","Timestamp":"2022-04-20T12:49:08-03:00"},"success":true}
   /chat/send/video:
     post:
       tags:
         - Chat 
       summary: Sends a video message
-      description: Sends a video message (must be base64 encoded in video/mp4 or video/3gpp format. Only H.264 video codec and AAC audio codec is supported.)
+      description: Sends a video message (must be base64 encoded in video/mp4 or video/3gpp format. Only H.264 video codec and AAC audio codec is supported.) MentionAll=true or a standalone @everyone mentions all group members; visible text is preserved. Explicit ContextInfo.MentionedJID supports ghost mentions.
       security:
         - ApiKeyAuth: []
       requestBody:
@@ -1674,6 +2147,66 @@ paths:
             application/json:
               schema:
                 example: {"code":200,"data":{"Details":"Sent","Id":"90B2F8B13FAC8A9CF6B06E99C7834DC5","Timestamp":"2022-04-20T12:49:08-03:00"},"success":true}
+  /chat/send/carousel:
+    post:
+      tags:
+        - Chat
+      summary: Sends an image carousel
+      description: >-
+        Sends 2-10 ordered JPEG/PNG cards as one native interactive message to
+        a direct PN/LID chat. All cards are validated before upload. Total image
+        bytes are limited to 16 MiB and the JSON request to 24 MiB. Preparation
+        has a 45-second budget and dispatch a detached 60-second budget; internal
+        send-lock queueing can exceed the HTTP deadline. Acknowledgement does
+        not prove rendering. The pinned whatsmeow version loses interactive
+        AdditionalNodes on recipient retry receipts, so recovery is unverified.
+        Never automatically resend after an ambiguous dispatch error or timeout.
+        Replace sample image URLs with your own. See API.md for complete limits. Stdio method is chat.send.carousel;
+        its existing 512-KiB line limit favors image URLs.
+      security:
+        - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/definitions/MessageCarousel'
+            example:
+              Phone: "15555550100"
+              Id: "carousel-example-1"
+              Body: "Choose a destination"
+              Cards:
+                - Body: "Summit"
+                  Image: "https://example.com/summit.jpg"
+                  Buttons:
+                    - type: reply
+                      title: "Choose"
+                      id: "summit"
+                - Body: "Coast"
+                  Image: "https://example.com/coast.png"
+                  Buttons:
+                    - type: cta_url
+                      title: "Details"
+                      url: "https://example.com/coast"
+      responses:
+        200:
+          description: Transport acknowledged the message; does not prove display or reading
+          content:
+            application/json:
+              schema:
+                example: {"code":200,"data":{"Details":"Sent","Id":"carousel-example-1","Timestamp":1700000000},"success":true}
+        400:
+          description: Invalid recipient, cards, actions or images
+        401:
+          description: Invalid user token
+        413:
+          description: JSON body exceeds 24 MiB
+        500:
+          description: Session unavailable, preparation/upload failure (not sent), or ambiguous dispatch; see error message
+        503:
+          description: Preparation canceled; message not sent
+        504:
+          description: Preparation deadline exceeded; message not sent
   /chat/send/list:
     post:
       tags:
@@ -1855,13 +2388,22 @@ paths:
       summary: Get chat message history
       description: |
         Retrieves message history for a specific chat, newest first. Requires history to be enabled.
+        With chat_jid=index, returns only the authenticated user's conversation index,
+        keyed by their user ID, with chat_jid and last_updated per chat (newest first).
+        Users with no stored messages receive an empty object. Other users' metadata is never included.
         History contains events, not a materialized view of the latest message contents.
         An edit is a separate row with message_type `edit`, its own message_id, the target
         message ID in quoted_message_id, and replacement text or caption in text_content
         (which can be empty). The original row is not modified. Consumers must apply edits
         to their targets, using protocolMessage.timestampMS in datajson for edit ordering
-        when available. Database timestamps represent insertion time, including for HistorySync.
+        when available. Database timestamps represent insertion time, including for HistorySync;
+        sent_at holds the send time WhatsApp reported, when known.
         A limited result may contain an edit without its original message.
+        Reactions, edits and deletes sent through the API are stored like received ones, with
+        sender_jid `me` and the send's own message_id. Reactions keep the target in quoted_message_id
+        (a removed reaction sent through the API has an empty text_content); deletes keep it in text_content.
+        Newsletter edits and deletes use a generated local history message_id because WhatsApp
+        reuses the target ID. Target fields and endpoint responses are unchanged.
         Live and HistorySync edits use the same fields. Legacy unknown rows are repaired
         when the same edit is redelivered; existing rows are not scanned or backfilled.
       security:
@@ -1870,7 +2412,7 @@ paths:
         - name: chat_jid
           in: query
           required: true
-          description: The JID (WhatsApp ID) of the chat to retrieve history for
+          description: The JID (WhatsApp ID) of the chat, or index for the authenticated user's conversation index
           schema:
             type: string
             example: "5491155553333@s.whatsapp.net"
@@ -1912,6 +2454,7 @@ paths:
                       sender_jid: "5491155554444@s.whatsapp.net"
                       message_id: "3EB0C767D26A1B5F7C83"
                       timestamp: "2023-12-01T15:30:00Z"
+                      sent_at: "2023-12-01T15:29:58Z"
                       message_type: "text"
                       text_content: "Hello, how are you?"
                       media_link: ""
@@ -2040,6 +2583,27 @@ paths:
             application/json:
               schema:
                 example: { "code": 200, "data": { "Details": "Group locked setting updated successfully" }, "success": true }
+  /group/memberaddmode:
+    post:
+      tags:
+        - Group
+      summary: Set group member add mode
+      description: Configures who can add participants to the group, only admins (admin_add) or any participant (all_member_add).
+      security:
+        - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/definitions/GroupMemberAddMode'
+      responses:
+        200:
+          description: Success
+          content:
+            application/json:
+              schema:
+                example: { "code": 200, "data": { "Details": "Group member add mode updated successfully" }, "success": true }
   /group/ephemeral:
     post:
       tags:
@@ -2382,6 +2946,677 @@ paths:
               schema:
                 example: { "code": 200, "data": { "Details": "Group join approval mode updated successfully" }, "success": true }
 
+  /chat/markplayed:
+    post:
+      tags:
+      - Chat
+      summary: Mark incoming audio as played
+      description: 'Sends played receipts, without playing or verifying media locally.
+        All IDs must belong to the supplied chat and sender. Legacy Chat/Sender JID
+        objects are also accepted. Stdio method: chat.markplayed.'
+      security:
+      - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                ChatPhone: &id001
+                  type: string
+                  description: Individual PN/LID or group JID.
+                  example: 123@g.us
+                SenderPhone:
+                  type: string
+                  description: 'Required for groups: original sender PN/LID JID.'
+                Id:
+                  type: array
+                  minItems: 1
+                  items:
+                    type: string
+              required:
+              - ChatPhone
+              - Id
+            example:
+              ChatPhone: 123@g.us
+              SenderPhone: 456@lid
+              Id:
+              - MESSAGE_ID
+      responses:
+        '200':
+          description: Success in the standard WuzAPI envelope.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: integer
+                  success:
+                    type: boolean
+                  data:
+                    type: object
+                    properties:
+                      Details:
+                        type: string
+        '400':
+          description: Invalid payload.
+        '401':
+          description: Missing or invalid user token.
+        '500':
+          description: No session or upstream operation failed.
+  /chat/star:
+    post:
+      tags:
+      - Chat
+      summary: Star or unstar a message
+      description: 'Use the original author and exact message ID. Set Star to false
+        to unstar. Stdio method: chat.star.'
+      security:
+      - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                Chat: *id001
+                Sender:
+                  type: string
+                  description: Required for groups; defaults to Chat for direct conversations.
+                Id:
+                  type: string
+                  minLength: 1
+                FromMe: &id002
+                  type: boolean
+                  description: Must be explicitly supplied.
+                Star: *id002
+              required:
+              - Chat
+              - Id
+              - FromMe
+              - Star
+            example:
+              Chat: 123@g.us
+              Sender: 456@lid
+              Id: MESSAGE_ID
+              FromMe: false
+              Star: true
+      responses:
+        '200':
+          description: Success in the standard WuzAPI envelope.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: integer
+                  success:
+                    type: boolean
+                  data:
+                    type: object
+                    properties:
+                      Details:
+                        type: string
+        '400':
+          description: Invalid payload.
+        '401':
+          description: Missing or invalid user token.
+        '500':
+          description: No session or upstream operation failed.
+  /chat/pinchat:
+    post:
+      tags:
+      - Chat
+      summary: Pin or unpin a conversation
+      description: 'Pins a conversation in the chat list; /chat/pin pins an individual
+        message. WhatsApp pin limits apply. Stdio method: chat.pinchat.'
+      security:
+      - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                Chat: *id001
+                Pin: *id002
+              required:
+              - Chat
+              - Pin
+            example:
+              Chat: 123@g.us
+              Pin: true
+      responses:
+        '200':
+          description: Success in the standard WuzAPI envelope.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: integer
+                  success:
+                    type: boolean
+                  data:
+                    type: object
+                    properties:
+                      Details:
+                        type: string
+        '400':
+          description: Invalid payload.
+        '401':
+          description: Missing or invalid user token.
+        '500':
+          description: No session or upstream operation failed.
+  /chat/mute:
+    post:
+      tags:
+      - Chat
+      summary: Mute or unmute a conversation
+      description: 'Updates WhatsApp conversation settings; does not suppress WuzAPI
+        webhooks. Stdio method: chat.mute. Unknown fields and trailing JSON are rejected.'
+      security:
+      - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                Chat: *id001
+                Mute: *id002
+                DurationSeconds:
+                  type: integer
+                  format: int64
+                  minimum: 0
+                  maximum: 9223372036
+                  description: Zero or omitted means indefinitely. Must be zero/omitted
+                    when unmuting.
+              required:
+              - Chat
+              - Mute
+              additionalProperties: false
+            example:
+              Chat: 123@g.us
+              Mute: true
+              DurationSeconds: 3600
+      responses:
+        '200':
+          description: Success in the standard WuzAPI envelope.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: integer
+                  success:
+                    type: boolean
+                  data:
+                    type: object
+                    properties:
+                      Details:
+                        type: string
+        '400':
+          description: Invalid payload.
+        '401':
+          description: Missing or invalid user token.
+        '500':
+          description: No session or upstream operation failed.
+  /chat/unread:
+    post:
+      tags:
+      - Chat
+      summary: Set conversation unread flag
+      description: 'False clears the flag. Changes conversation state, not message read
+        receipts; use /chat/markread for receipts. Stdio method: chat.unread. Unknown
+        fields and trailing JSON are rejected.'
+      security:
+      - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                Chat: *id001
+                Unread: *id002
+              required:
+              - Chat
+              - Unread
+              additionalProperties: false
+            example:
+              Chat: 123@g.us
+              Unread: true
+      responses:
+        '200':
+          description: Success in the standard WuzAPI envelope.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: integer
+                  success:
+                    type: boolean
+                  data:
+                    type: object
+                    properties:
+                      Details:
+                        type: string
+        '400':
+          description: Invalid payload.
+        '401':
+          description: Missing or invalid user token.
+        '500':
+          description: No session or upstream operation failed.
+  /chat/deletechat:
+    post:
+      tags:
+      - Chat
+      summary: Delete a chat conversation
+      description: 'Deletes the whole conversation on every device of the account,
+        like Delete chat in the phone app (app state). Send the last message when
+        known: WhatsApp clients use it to decide what the deletion covers. Messages
+        stored in WuzAPI history are not deleted. Stdio method: chat.deletechat.
+        Unknown fields and trailing JSON are rejected.'
+      security:
+      - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                Chat: *id001
+                DeleteMedia:
+                  type: boolean
+                  description: Also delete the chat's media files. Default false.
+                LastMessageTimestamp:
+                  type: integer
+                  format: int64
+                  minimum: 1
+                  description: Unix seconds of the chat's last message. Defaults to now.
+                LastMessageId:
+                  type: string
+                  description: ID of the chat's last message. Requires LastMessageTimestamp
+                    and LastMessageFromMe.
+                LastMessageFromMe:
+                  type: boolean
+                LastMessageSender:
+                  type: string
+                  description: Author JID of the last message, required only when someone
+                    else sent it in a group.
+              required:
+              - Chat
+              additionalProperties: false
+            example:
+              Chat: 5491112345678@s.whatsapp.net
+              LastMessageTimestamp: 1700000000
+              LastMessageId: MESSAGE_ID
+              LastMessageFromMe: false
+      responses:
+        '200':
+          description: Success in the standard WuzAPI envelope.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: integer
+                  success:
+                    type: boolean
+                  data:
+                    type: object
+                    properties:
+                      Details:
+                        type: string
+        '400':
+          description: Invalid payload.
+        '401':
+          description: Missing or invalid user token.
+        '500':
+          description: No session or upstream operation failed.
+  /labels/edit:
+    post:
+      tags:
+      - Labels
+      summary: Create, edit or delete a label
+      description: 'Deleted=true deletes. Otherwise Name and Color are required. Caller
+        chooses an unused ID for creation. WhatsApp account/client support applies,
+        especially Business accounts. No local catalog or listing is provided. Stdio
+        method: labels.edit. Unknown fields and trailing JSON are rejected.'
+      security:
+      - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                LabelID: &id003
+                  type: string
+                  pattern: ^(0|[1-9][0-9]*)$
+                  description: Canonical unsigned 32-bit decimal ID. Caller manages
+                    IDs.
+                  example: '7'
+                Name:
+                  type: string
+                  minLength: 1
+                  maxLength: 100
+                  description: Nonblank; required unless deleting.
+                Color:
+                  type: integer
+                  minimum: 0
+                  maximum: 19
+                  description: Required unless deleting.
+                Deleted: *id002
+              required:
+              - LabelID
+              - Deleted
+              additionalProperties: false
+            example:
+              LabelID: '7'
+              Name: Customer
+              Color: 3
+              Deleted: false
+      responses:
+        '200':
+          description: Success in the standard WuzAPI envelope.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: integer
+                  success:
+                    type: boolean
+                  data:
+                    type: object
+                    properties:
+                      Details:
+                        type: string
+        '400':
+          description: Invalid payload.
+        '401':
+          description: Missing or invalid user token.
+        '500':
+          description: No session or upstream operation failed.
+  /labels/chat:
+    post:
+      tags:
+      - Labels
+      summary: Assign or remove a chat label
+      description: 'Use Labeled=false to remove. Applications retain label IDs; no local
+        catalog is maintained. Stdio method: labels.chat. Unknown fields and trailing
+        JSON are rejected.'
+      security:
+      - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                Chat: *id001
+                LabelID: *id003
+                Labeled: *id002
+              required:
+              - Chat
+              - LabelID
+              - Labeled
+              additionalProperties: false
+            example:
+              Chat: 123@g.us
+              LabelID: '7'
+              Labeled: true
+      responses:
+        '200':
+          description: Success in the standard WuzAPI envelope.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: integer
+                  success:
+                    type: boolean
+                  data:
+                    type: object
+                    properties:
+                      Details:
+                        type: string
+        '400':
+          description: Invalid payload.
+        '401':
+          description: Missing or invalid user token.
+        '500':
+          description: No session or upstream operation failed.
+  /labels/message:
+    post:
+      tags:
+      - Labels
+      summary: Assign or remove a message label
+      description: 'Uses the original message ID. Labeled=false removes the association.
+        No local catalog is maintained. Stdio method: labels.message. Unknown fields
+        and trailing JSON are rejected.'
+      security:
+      - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                Chat: *id001
+                LabelID: *id003
+                Id:
+                  type: string
+                  minLength: 1
+                Labeled: *id002
+              required:
+              - Chat
+              - LabelID
+              - Id
+              - Labeled
+              additionalProperties: false
+            example:
+              Chat: 123@g.us
+              LabelID: '7'
+              Id: MESSAGE_ID
+              Labeled: true
+      responses:
+        '200':
+          description: Success in the standard WuzAPI envelope.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: integer
+                  success:
+                    type: boolean
+                  data:
+                    type: object
+                    properties:
+                      Details:
+                        type: string
+        '400':
+          description: Invalid payload.
+        '401':
+          description: Missing or invalid user token.
+        '500':
+          description: No session or upstream operation failed.
+  /chat/poll/vote:
+    post:
+      tags:
+      - Chat
+      summary: Vote in a poll or retract a vote
+      description: 'FromMe describes the poll creator. Preserve original PN/LID metadata.
+        Requires the original message secret in this session store; missing secrets
+        abort before sending. Caller enforces available options and selection limit.
+        Failed sends are not automatically replayed. Stdio method: chat.poll.vote. Unknown
+        fields and trailing JSON are rejected.'
+      security:
+      - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                Chat: *id001
+                Sender:
+                  type: string
+                  description: Original poll creator PN/LID JID, required even for direct
+                    chats.
+                Id:
+                  type: string
+                  minLength: 1
+                  description: Original poll message ID.
+                FromMe: *id002
+                Options:
+                  type: array
+                  uniqueItems: true
+                  items:
+                    type: string
+                    minLength: 1
+                  description: Exact distinct nonblank option names. Empty array retracts
+                    the vote; null is invalid.
+              required:
+              - Chat
+              - Sender
+              - Id
+              - FromMe
+              - Options
+              additionalProperties: false
+            example:
+              Chat: 123@g.us
+              Sender: 456@lid
+              Id: POLL_MESSAGE_ID
+              FromMe: false
+              Options:
+              - 'Yes'
+      responses:
+        '200':
+          description: Success in the standard WuzAPI envelope.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: integer
+                  success:
+                    type: boolean
+                  data:
+                    type: object
+                    properties:
+                      Details:
+                        type: string
+                        example: Sent
+                      Id:
+                        type: string
+                      Timestamp:
+                        type: integer
+                        format: int64
+                        description: Unix seconds.
+        '400':
+          description: Invalid payload.
+        '401':
+          description: Missing or invalid user token.
+        '500':
+          description: No session or upstream operation failed.
+  /user/business-profile:
+    post:
+      tags:
+      - User
+      summary: Look up a business profile
+      description: 'Uses the authenticated user session. Returned profile fields may
+        be empty. No local cache. A nil result returns 404; upstream errors, including
+        unavailable profiles, return 500. Stdio method: user.business-profile. Unknown
+        fields and trailing JSON are rejected.'
+      security:
+      - ApiKeyAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                Phone:
+                  type: string
+                  description: International phone without +, PN JID, or LID JID. Groups/channels
+                    are rejected.
+                  example: '5491112345678'
+              required:
+              - Phone
+              additionalProperties: false
+            example:
+              Phone: '5491112345678'
+      responses:
+        '200':
+          description: Success in the standard WuzAPI envelope.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: integer
+                  success:
+                    type: boolean
+                  data:
+                    type: object
+                    properties:
+                      JID:
+                        type: string
+                      Address:
+                        type: string
+                      Email:
+                        type: string
+                      BusinessHoursTimeZone:
+                        type: string
+                      Categories:
+                        type: array
+                        items:
+                          type: object
+                      ProfileOptions:
+                        type: object
+                        additionalProperties:
+                          type: string
+                      BusinessHours:
+                        type: array
+                        items:
+                          type: object
+        '400':
+          description: Invalid payload.
+        '401':
+          description: Missing or invalid user token.
+        '500':
+          description: No session or upstream operation failed.
+        '404':
+          description: Business profile unavailable (nil result).
+
 definitions:
   ContextInfo:
     type: object
@@ -2436,6 +3671,13 @@ definitions:
       events:
         type: string
         example: "All"
+      startupPending:
+        type: boolean
+        description: Present and true only while waiting for staged startup connect.
+      startupConnectAt:
+        type: string
+        format: date-time
+        description: Estimated startup connection time; absent when not waiting.
       proxy_config:
         type: object
         properties:
@@ -2607,8 +3849,13 @@ definitions:
       timestamp:
         type: string
         format: date-time
-        description: "Timestamp when the message was sent/received"
+        description: "When the row was stored. HistorySync messages are stored at sync time, so use sent_at for the send time"
         example: "2023-12-01T15:30:00Z"
+      sent_at:
+        type: string
+        format: date-time
+        description: "When the message was sent, as reported by WhatsApp. Omitted when unknown, including rows stored before this field existed"
+        example: "2023-12-01T15:29:58Z"
       message_type:
         type: string
         description: "Type of message (text, image, audio, video, document, sticker, contact, location, etc.)"
@@ -2656,12 +3903,12 @@ definitions:
         type: boolean
   DownloadMedia:
     type: object
-    required:
-      - Url
-      - MediaKey
-      - Mimetype
-      - FileSHA256
-      - FileLength
+    description: >-
+      Provide DirectPath or Url. DirectPath takes precedence; otherwise the path
+      and query are derived from Url. Encrypted media requires MediaKey,
+      FileEncSHA256 and FileSHA256. For unencrypted Channel/Newsletter media,
+      omit MediaKey and FileEncSHA256 or pass empty strings. FileSHA256 is
+      optional for unencrypted media and is verified when supplied.
     properties:
       Url:
         type: string
@@ -2671,6 +3918,7 @@ definitions:
         type: string
       Mimetype:
         type: string
+        description: MIME type used in the returned data URL.
       FileEncSHA256:
         type: string
       FileSHA256:
@@ -2730,6 +3978,7 @@ definitions:
       - Vcard
     properties:
       Phone:
+        description: "Destination phone digits (optional leading +) or full WhatsApp JID, including @lid; use @g.us for groups where supported. Bare numeric IDs use cached PN/LID mappings with a phone-number fallback. Usernames and BSUIDs are not supported. See the message destination rules above."
         type: string
         example: "5491155553935"
       Name:
@@ -2755,6 +4004,7 @@ definitions:
       - Longitude
     properties:
       Phone:
+        description: "Destination phone digits (optional leading +) or full WhatsApp JID, including @lid; use @g.us for groups where supported. Bare numeric IDs use cached PN/LID mappings with a phone-number fallback. Usernames and BSUIDs are not supported. See the message destination rules above."
         type: string
         example: "5491155553935"
       Name:
@@ -2809,6 +4059,10 @@ definitions:
         items:
           type: string
           example: "Red"
+      SelectableCount:
+        type: integer
+        description: Optional. How many options each voter may pick. 1 (default) for a single answer, 0 for any number, or up to the number of options.
+        example: 0
       Id:
         type: string
         example: "3EB06F9067F80BAB89FF"
@@ -2820,6 +4074,7 @@ definitions:
       - Desc
     properties:
       Phone:
+        description: "Destination phone digits (optional leading +) or full WhatsApp JID, including @lid; use @g.us for groups where supported. Bare numeric IDs use cached PN/LID mappings with a phone-number fallback. Usernames and BSUIDs are not supported. See the message destination rules above."
         type: string
         example: "5521971532700"
       ButtonText:
@@ -2886,6 +4141,80 @@ definitions:
             type: string
             example: "5491155553935@s.whatsapp.net"
 
+  MessageCarousel:
+    type: object
+    additionalProperties: false
+    required: [Phone, Body, Cards]
+    properties:
+      Phone:
+        type: string
+        description: Bare phone number or direct PN/LID JID; no groups, bots or device-specific JIDs
+        example: "15555550100"
+      Id:
+        type: string
+        maxLength: 128
+        description: Optional printable ASCII without whitespace. Generated when omitted. Correlation only; reuse is not idempotency and does not replace history.
+        example: "carousel-example-1"
+      Body:
+        type: string
+        minLength: 1
+        maxLength: 1024
+        example: "Choose a destination"
+      Cards:
+        type: array
+        minItems: 2
+        maxItems: 10
+        items:
+          $ref: '#/definitions/CarouselCard'
+  CarouselCard:
+    type: object
+    additionalProperties: false
+    required: [Body, Image, Buttons]
+    properties:
+      Body:
+        type: string
+        minLength: 1
+        maxLength: 160
+        example: "Summit"
+      Image:
+        type: string
+        description: JPEG/PNG data URL or HTTP(S) URL. Images total at most 16 MiB, 4096px per side and 16 megapixels each.
+        example: "https://example.com/summit.jpg"
+      Buttons:
+        type: array
+        minItems: 1
+        maxItems: 3
+        items:
+          $ref: '#/definitions/CarouselButton'
+  CarouselButton:
+    type: object
+    additionalProperties: false
+    required: [title]
+    properties:
+      type:
+        type: string
+        enum: ["", reply, cta_url, cta_call]
+        default: reply
+        description: Omitted or empty type means reply.
+      title:
+        type: string
+        minLength: 1
+        maxLength: 20
+      id:
+        type: string
+        minLength: 1
+        maxLength: 200
+        description: Required for reply, without controls, unique across all cards. Omit for other actions.
+        example: "summit"
+      url:
+        type: string
+        maxLength: 2048
+        description: Required for cta_url; absolute HTTP(S), no credentials, whitespace or controls. Omit for other actions.
+        example: "https://example.com/summit"
+      phone_number:
+        type: string
+        description: Required for cta_call; optional leading + and 6-15 digits. Omit for other actions.
+        example: "+15555550100"
   MessageButtons:
     type: object
     required:
@@ -2894,6 +4223,7 @@ definitions:
       - Buttons
     properties:
       Phone:
+        description: "Destination phone digits (optional leading +) or full WhatsApp JID, including @lid; use @g.us for groups where supported. Bare numeric IDs use cached PN/LID mappings with a phone-number fallback. Usernames and BSUIDs are not supported. See the message destination rules above."
         type: string
         example: "5521971532700"
       Body:
@@ -2955,7 +4285,12 @@ definitions:
       - Phone
       - Body
     properties:
+      MentionAll:
+        type: boolean
+        default: false
+        description: Mention all current group participants without visible phone numbers. A standalone @everyone also enables this; text is preserved. Direct chats are rejected and participant lookup failures abort sending.
       Phone:
+        description: "Destination phone digits (optional leading +) or full WhatsApp JID, including @lid; use @g.us for groups where supported. Bare numeric IDs use cached PN/LID mappings with a phone-number fallback. Usernames and BSUIDs are not supported. See the message destination rules above."
         type: string
         example: "5491155553935"
       Body:
@@ -2965,6 +4300,10 @@ definitions:
         type: boolean
         description: "Set to true to enable link preview generation (default is false)"
         example: true
+      LinkPreviewURL:
+        type: string
+        description: "Optional https URL whose Open Graph tags build the preview card when LinkPreview is true. The card still points to the first link in Body. Ignored if not a valid https URL."
+        example: "https://example.com/preview"
       Id:
         type: string
         example: "ABCDABCD1234"
@@ -2982,7 +4321,12 @@ definitions:
       - Phone
       - Image
     properties:
+      MentionAll:
+        type: boolean
+        default: false
+        description: Mention all current group participants without visible phone numbers. A standalone @everyone also enables this; text is preserved. Direct chats are rejected and participant lookup failures abort sending.
       Phone:
+        description: "Destination phone digits (optional leading +) or full WhatsApp JID, including @lid; use @g.us for groups where supported. Bare numeric IDs use cached PN/LID mappings with a phone-number fallback. Usernames and BSUIDs are not supported. See the message destination rules above."
         type: string
         example: "5491155553935"
       Image:
@@ -3005,6 +4349,7 @@ definitions:
       - Audio
     properties:
       Phone:
+        description: "Destination phone digits (optional leading +) or full WhatsApp JID, including @lid; use @g.us for groups where supported. Bare numeric IDs use cached PN/LID mappings with a phone-number fallback. Usernames and BSUIDs are not supported. See the message destination rules above."
         type: string
         example: "5491155553935"
       Audio:
@@ -3039,7 +4384,12 @@ definitions:
       - Phone
       - Video 
     properties:
+      MentionAll:
+        type: boolean
+        default: false
+        description: Mention all current group participants without visible phone numbers. A standalone @everyone also enables this; text is preserved. Direct chats are rejected and participant lookup failures abort sending.
       Phone:
+        description: "Destination phone digits (optional leading +) or full WhatsApp JID, including @lid; use @g.us for groups where supported. Bare numeric IDs use cached PN/LID mappings with a phone-number fallback. Usernames and BSUIDs are not supported. See the message destination rules above."
         type: string
         example: "5491155553935"
       Video:
@@ -3065,6 +4415,7 @@ definitions:
       - Sticker
     properties:
       Phone:
+        description: "Destination phone digits (optional leading +) or full WhatsApp JID, including @lid; use @g.us for groups where supported. Bare numeric IDs use cached PN/LID mappings with a phone-number fallback. Usernames and BSUIDs are not supported. See the message destination rules above."
         type: string
         example: "5491155553935"
       Sticker:
@@ -3105,7 +4456,12 @@ definitions:
       - Document 
       - FileName 
     properties:
+      MentionAll:
+        type: boolean
+        default: false
+        description: Mention all current group participants without visible phone numbers. A standalone @everyone also enables this; text is preserved. Direct chats are rejected and participant lookup failures abort sending.
       Phone:
+        description: "Destination phone digits (optional leading +) or full WhatsApp JID, including @lid; use @g.us for groups where supported. Bare numeric IDs use cached PN/LID mappings with a phone-number fallback. Usernames and BSUIDs are not supported. See the message destination rules above."
         type: string
         example: "5491155553935"
       Document:
@@ -3114,6 +4470,10 @@ definitions:
       FileName:
         type: string
         example: file.txt
+      MimeType:
+        type: string
+        description: Explicit document MIME override. If omitted, uses the declared data URL or HTTP type, then the filename extension, then content detection. Missing, invalid, and generic octet-stream source types fall back; an implicit data URL text/plain default is not a declaration.
+        example: "text/plain"
       Id:
         type: string
         example: "ABCDABCD1234"
@@ -3435,6 +4795,27 @@ definitions:
           type: string
           description: List of participant phone numbers (without country code prefix symbols)
         example: [ "5491112345678", "5491123456789" ]
+      MemberAddMode:
+        type: string
+        enum: [ "admin_add", "all_member_add" ]
+        description: Optional. Who can add participants to the new group. When omitted, whatsmeow's default applies (all_member_add).
+        example: "admin_add"
+
+  GroupMemberAddMode:
+    type: object
+    required:
+      - GroupJID
+      - Mode
+    properties:
+      GroupJID:
+        type: string
+        description: The JID of the group to configure
+        example: "120363312246943103@g.us"
+      Mode:
+        type: string
+        enum: [ "admin_add", "all_member_add" ]
+        description: admin_add to let only admins add participants, all_member_add to let any participant add them.
+        example: "admin_add"
 
   GroupLocked:
     type: object

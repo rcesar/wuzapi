@@ -91,7 +91,53 @@ var migrations = []Migration{
 		Name:  "add_days_to_sync_history",
 		UpSQL: `ALTER TABLE users ADD COLUMN IF NOT EXISTS days_to_sync_history INTEGER DEFAULT 0;`,
 	},
+	{
+		ID:    14,
+		Name:  "add_proxy_pool",
+		UpSQL: addProxyPoolSQL,
+	},
+	{
+		ID:   15,
+		Name: "add_device_jid",
+		UpSQL: `ALTER TABLE users ADD COLUMN IF NOT EXISTS device_jid TEXT NOT NULL DEFAULT '';
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_users_device_jid ON users(device_jid) WHERE device_jid <> '';`,
+	},
+	{
+		// sent_at is when WhatsApp says the message was sent; timestamp stays the
+		// time the row was stored (history sync stores old messages at pairing time).
+		ID:    16,
+		Name:  "add_message_sent_at",
+		UpSQL: `ALTER TABLE message_history ADD COLUMN IF NOT EXISTS sent_at TIMESTAMP;`,
+	},
+	{
+		// Preserve the UTC interpretation previously returned by lib/pq for
+		// timestamp without time zone, regardless of the database session zone.
+		ID:    17,
+		Name:  "message_sent_at_timezone",
+		UpSQL: `ALTER TABLE message_history ALTER COLUMN sent_at TYPE TIMESTAMPTZ USING sent_at AT TIME ZONE 'UTC';`,
+	},
+	{
+		ID:    18,
+		Name:  "unique_user_tokens",
+		UpSQL: uniqueUserTokensSQL,
+	},
 }
+
+const addProxyPoolSQL = `
+-- PostgreSQL version
+CREATE TABLE IF NOT EXISTS proxy_pool (
+    id TEXT PRIMARY KEY,
+    label TEXT NOT NULL DEFAULT '',
+    proxy_url TEXT NOT NULL UNIQUE,
+    max_devices INTEGER NOT NULL DEFAULT 1 CHECK (max_devices >= 1),
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS proxy_pool_id TEXT REFERENCES proxy_pool(id) ON DELETE RESTRICT;
+CREATE INDEX IF NOT EXISTS idx_users_proxy_pool_id ON users (proxy_pool_id);
+
+-- SQLite version (handled in code)
+`
 
 const changeIDToStringSQL = `
 -- Migration to change ID from integer to random string
@@ -533,6 +579,47 @@ func applyMigration(db *sqlx.DB, migration Migration) error {
 		} else {
 			_, err = tx.Exec(migration.UpSQL)
 		}
+	} else if migration.ID == 15 {
+		if db.DriverName() == "sqlite" {
+			err = addColumnIfNotExistsSQLite(tx, "users", "device_jid", "TEXT NOT NULL DEFAULT ''")
+			if err == nil {
+				_, err = tx.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_device_jid ON users(device_jid) WHERE device_jid <> ''`)
+			}
+		} else {
+			_, err = tx.Exec(migration.UpSQL)
+		}
+	} else if migration.ID == 17 {
+		if db.DriverName() != "sqlite" {
+			_, err = tx.Exec(migration.UpSQL)
+		}
+	} else if migration.ID == 16 {
+		if db.DriverName() == "sqlite" {
+			err = addColumnIfNotExistsSQLite(tx, "message_history", "sent_at", "DATETIME")
+		} else {
+			_, err = tx.Exec(migration.UpSQL)
+		}
+	} else if migration.ID == 14 {
+		if db.DriverName() == "sqlite" {
+			err = createTableIfNotExistsSQLite(tx, "proxy_pool", `
+				CREATE TABLE proxy_pool (
+					id TEXT PRIMARY KEY,
+					label TEXT NOT NULL DEFAULT '',
+					proxy_url TEXT NOT NULL UNIQUE,
+					max_devices INTEGER NOT NULL DEFAULT 1 CHECK (max_devices >= 1),
+					enabled BOOLEAN NOT NULL DEFAULT 1,
+					created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+				)`)
+			if err == nil {
+				err = addColumnIfNotExistsSQLite(tx, "users", "proxy_pool_id", "TEXT REFERENCES proxy_pool(id) ON DELETE RESTRICT")
+			}
+			if err == nil {
+				_, err = tx.Exec(`CREATE INDEX IF NOT EXISTS idx_users_proxy_pool_id ON users (proxy_pool_id)`)
+			}
+		} else {
+			_, err = tx.Exec(migration.UpSQL)
+		}
+	} else if migration.ID == 18 {
+		err = migrateUniqueUserTokens(tx)
 	} else if migration.ID == 10 || migration.ID == 12 {
 		if db.DriverName() == "sqlite" {
 			err = addColumnIfNotExistsSQLite(tx, "users", "webhook_use_proxy", "BOOLEAN DEFAULT 1")

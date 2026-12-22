@@ -15,7 +15,7 @@ Be very careful—do not use this to send SPAM or anything similar. Use at your 
 ## Available endpoints
 
 * **Session:** Connect, disconnect, and log out from WhatsApp. Retrieve connection status and QR codes for scanning.
-* **Messages:** Send text, image, audio, document, template, video, sticker, location, contact, and poll messages.
+* **Messages:** Send text, image, audio, document, template, video, sticker, location, contact, poll, and image carousel messages.
 * **Users:** Check if phone numbers have WhatsApp, get user information and avatars, and retrieve the full contact list.
 * **Chat:** Set presence (typing/paused, recording media), mark messages as read, download images from messages, send reactions.
 * **Groups:** Create, delete and list groups, get info, get invite links, set participants, change group photos and names.
@@ -76,8 +76,11 @@ you can use to alter behaviour
 * -color : enable colored output for console logs
 * -osname : Connection OS Name in Whatsapp
 * -autopresence : automatic presence after connecting, either available (default) or unavailable
+* -proxypoolfallback : when every proxy pool entry is full, either block (default, refuse to connect) or direct (connect without a proxy)
 * -skipmedia : Skip downloading media from messages
+* -skipcontacts : Do not store contacts and chat settings synced from WhatsApp (see [Contact data minimization](#contact-data-minimization))
 * -wadebug : enable whatsmeow debug, either INFO or DEBUG levels are suported
+* -webhookverifytls : verify the TLS certificate of webhook receivers (default false, see [Webhook TLS verification](#webhook-tls-verification))
 
 * -sslcertificate : SSL Certificate File
 * -sslprivatekey : SSL Private Key File
@@ -122,6 +125,29 @@ WUZAPI_GLOBAL_ENCRYPTION_KEY=your_32_byte_encryption_key_here
 WUZAPI_GLOBAL_HMAC_KEY=your_global_hmac_key_here
 ```
 
+#### User token uniqueness upgrade
+
+Migration 18 adds a unique index on `users.token` for SQLite and PostgreSQL.
+It does not rotate tokens, delete accounts, or choose an owner for a shared token.
+If any token is duplicated (including an empty token), startup stops before the
+migration is recorded and reports up to 20 affected user IDs without printing tokens.
+
+Before upgrading, identify affected accounts without displaying their credentials:
+
+```sql
+SELECT id FROM users
+WHERE token IN (SELECT token FROM users GROUP BY token HAVING COUNT(*) > 1)
+ORDER BY id;
+```
+
+Assign distinct, nonblank tokens to the affected accounts using the previous
+version's admin update API before the upgrade, or a parameterized database update
+while the service is stopped. Update the affected integrations to use their new
+tokens, then restart; the migration safely retries. Back up the database before
+maintenance. Existing distinct tokens are preserved byte for byte. Authentication
+rejects empty and whitespace-only credentials, including legacy entries in cache.
+Concurrent user creation and token edits that collide return HTTP `409`.
+
 #### Optional Settings
 
 ```
@@ -129,6 +155,7 @@ TZ=America/New_York
 WEBHOOK_FORMAT=json
 SESSION_DEVICE_NAME=WuzAPI
 WUZAPI_AUTO_PRESENCE=available
+WUZAPI_PROXY_POOL_FALLBACK=block
 WUZAPI_PORT=8080
 WUZAPI_GLOBAL_WEBHOOK=https://your-global-webhook.url
 WEBHOOK_RETRY_ENABLED=true
@@ -178,6 +205,19 @@ output. It controls WuzAPI's zerolog logger, not Whatsmeow's `-wadebug` output.
 Compose and Swarm forward `LOG_LEVEL`; for Swarm, export it before deploying since
 `docker stack deploy` does not automatically read `.env` for substitution.
 
+Per-event traffic is logged at `debug`, since it scales with the volume the
+server receives rather than with anything an operator needs to act on:
+`Message Received`, `Message delivered`, `Message was read`, `Chat Presence
+received`, `Facebook message received` and the delete/edit detections. The
+same applies to two webhook notices that describe a supported setup rather
+than a problem, and fire once per discarded event: `Skipping webhook. Not
+subscribed for this type` (the session subscribed to a subset of the events)
+and `No webhook set for user` (RabbitMQ-only or polling setups).
+
+Actions the API performs on request — `Message sent`, `Message deleted`,
+`Message pinned` and so on — stay at `info`. Use `LOG_LEVEL=debug` to bring
+the per-event traffic back.
+
 ### Important Notes
 
 #### Auto-Generated Credentials
@@ -205,6 +245,11 @@ DB_SSLMODE=false
 **For SQLite (default):**
 No database configuration needed - SQLite is used by default if no PostgreSQL settings are provided.
 
+All tables are stored in `dbdata/main.db`. Stop older instances before upgrading:
+existing `users.db` tables are migrated automatically on startup. The migration retains
+`users.db` as a pre-migration copy (it is not kept in sync), runs once, and aborts without
+merging data if an object with the same name already exists in `main.db`.
+
 #### Optional Settings
 ```
 TZ=America/New_York
@@ -213,12 +258,95 @@ SESSION_DEVICE_NAME=WuzAPI
 WUZAPI_PORT=8080 # Port for the WuzAPI server
 WUZAPI_GLOBAL_WEBHOOK= # Global webhook URL for all instances
 WUZAPI_AUTO_PRESENCE=available # use unavailable to preserve primary-phone push notifications
+WUZAPI_PROXY_POOL_FALLBACK=block # use direct to connect without a proxy when the proxy pool is full
+WUZAPI_HISTORY_TRIM_INTERVAL=1 # trim a chat's history on every Nth saved message
+WUZAPI_STARTUP_CONNECT_GAP= # e.g. 10m: connect the sessions one at a time at startup (empty or 0: all at once)
+WUZAPI_STARTUP_CONNECT_FIRST= # comma-separated user names that connect first
+WUZAPI_STARTUP_CONNECT_UNTIL= # RFC3339 time: the gap applies only to a start before it
+WUZAPI_WEBHOOK_VERIFY_TLS=false # use true to verify webhook receivers' TLS certificates
 ```
 
 `WUZAPI_AUTO_PRESENCE` controls the presence announced after a session connects or
 its push name changes. The default `available` value preserves the existing behavior
 and enables contact presence updates. Set it to `unavailable` to keep the linked
 client offline so WhatsApp continues sending push notifications to the primary phone.
+
+`WUZAPI_PROXY_POOL_FALLBACK` applies when the admin [proxy pool](API.md#proxy-pool) has
+enabled proxies but all of them are at capacity. The default `block` refuses the connect
+with `503`, so a number never silently connects from the host IP. Set it to `direct` to
+connect without a proxy instead; nothing is saved, so the next connect tries the pool again.
+
+### Staged startup connect
+
+At startup WuzAPI reconnects every session that was connected at shutdown, all in the
+same second. With many sessions this can open all connections at once, which WhatsApp or
+a shared proxy may not accept well. Set `WUZAPI_STARTUP_CONNECT_GAP` to connect them one
+at a time instead: the first session connects at once and each next one connects the
+gap after the previous one started.
+
+```
+WUZAPI_STARTUP_CONNECT_GAP=10m
+WUZAPI_STARTUP_CONNECT_FIRST=alpha,beta
+WUZAPI_STARTUP_CONNECT_UNTIL=2026-12-31T00:00:00Z
+```
+
+* `WUZAPI_STARTUP_CONNECT_GAP`: a Go duration such as `30s` or `10m`, at most `24h`. Unset,
+  empty or `0` keeps the default behavior (all sessions at once). A value that is set but
+  invalid (for example `10min`, or a negative number) logs one error and uses `10m`, so a
+  typo does not turn the staging off.
+* `WUZAPI_STARTUP_CONNECT_FIRST`: comma-separated user names (`users.name`) that connect first,
+  in that order. Every other session follows, sorted by name. A name that matches no
+  connected user is ignored with a warning. It has no effect without a gap.
+* `WUZAPI_STARTUP_CONNECT_UNTIL`: an RFC3339 time that makes the gap a one-shot window.
+  When set, the gap applies only to a process that starts before that time; a later start
+  connects every session at once. Unset or empty: the gap applies at every start. An invalid
+  value logs one error and the gap applies. It is read once at startup and ignored without a gap.
+
+The sessions connect in a background goroutine, so `/health` and the HTTP server do not
+wait. With N sessions the last one connects (N-1) times the gap after the start. A session
+that waits answers sends with `no session`; WhatsApp keeps what it missed and delivers it
+after the session connects. While a session waits, `/session/status` and its row in
+`/admin/users` report `connected: false` plus `startupPending: true` and `startupConnectAt`
+(an RFC3339 estimate). At its turn a session is read again from the database and goes through the
+same reservation as `/session/connect`: a session that was connected or disconnected in the
+meantime is skipped and does not use up a gap. `POST /session/disconnect` on a waiting
+session cancels its turn and clears `connected`. The loop stops on SIGTERM or SIGINT.
+
+### Closed-socket recovery
+
+WuzAPI automatically attempts to reconnect a session when a message send or chat
+presence request fails with `frame socket is closed`. It waits two seconds for
+whatsmeow's normal reconnect to finish, skips recovery if already connected, and
+allows at most one recovery request per minute per session. Recovery reuses the
+existing session and proxy; it does not retry the failed message or change the
+HTTP error response. Connection attempts and failures are logged with the user ID.
+
+Set `WUZAPI_SOCKET_RECOVERY=false` or pass `-socketrecovery=false` to disable this
+fallback (enabled by default). The environment variable overrides the flag.
+Explicit disconnect, logout, and user deletion stop recovery. No background
+health polling is added; subsequent send failures can trigger another attempt
+after the cooldown if recovery fails.
+
+### App state recovery
+
+WhatsApp syncs chat settings (unread, mute, archive, pin, star, labels) between
+devices as app state collections. When a collection fails verification (for example
+`mismatching LTHash`), it stays broken and writes to it, such as `/chat/unread` or
+`/chat/archive`, fail with `409 conflict`. WuzAPI now repairs it: after a failed
+incremental sync it runs a full resync of that collection (at most once per hour),
+and if a full sync fails it asks the primary phone for a fresh copy of the
+collection (at most once every six hours). The phone only answers while WhatsApp is
+open on it, so writes can keep failing until then. Each step is logged with the user
+ID and collection. Cooldowns are kept in memory per session and reset when a
+recovery completes.
+
+Set `WUZAPI_APPSTATE_RECOVERY=false` or pass `-appstaterecovery=false` to disable it
+(enabled by default). The environment variable overrides the flag.
+
+If the phone never repairs a collection, `POST /session/appstate/reset` asks it to
+reset that collection as a last resort. This logs out every linked device of the
+account, which must then be linked again; it is never sent automatically. See
+[API.md](API.md#reset-app-state-collections).
 
 ### RabbitMQ Integration
 WuzAPI supports sending WhatsApp events to a RabbitMQ queue for global event distribution. When enabled, all WhatsApp events will be published to the specified queue regardless of individual user webhook configurations.
@@ -236,6 +364,16 @@ When enabled:
 * Events will include the userId and instanceName
 * This works alongside webhook configurations - events will be sent to both RabbitMQ and any configured webhooks
 * The integration is global and affects all instances
+
+### Webhook TLS verification
+
+By default, webhook deliveries do not verify the receiver's TLS certificate, so
+existing deployments that post to receivers with self-signed certificates keep
+working. Without verification, anyone on the network path can impersonate the
+receiver and read or alter every event. Set `WUZAPI_WEBHOOK_VERIFY_TLS=true` (or
+`-webhookverifytls`) to verify certificates against the system's trusted roots;
+`.env.sample` enables it for new installations. A receiver with a self-signed or
+private CA certificate then needs that CA in the container's or host's trust store.
 
 ### Webhook Security with HMAC
 
@@ -280,6 +418,17 @@ To interact with the API, you must include the `Authorization` header in HTTP re
 * A Swagger API reference at [/api](/api)
 * A sample web page to connect and scan QR codes at [/login](/login)
 * A fully featured Dashboard to create, manage and test instances at [/dashboard](dashboard)
+
+Message send endpoints accept full phone-number, LID (`@lid`), and group JIDs where supported, in addition to international phone digits. Preserve the full chat JID when replying. See [message destinations and stdio examples](API.md#message-destinations-phone) for resolution rules and unsupported formats.
+
+## Web messaging client
+
+Open **`/client/`** on your WuzAPI server for the Svelte web client: chats,
+contacts, groups, paginated history, attachments, voice recording and playback.
+Sign in with a user token and enable history in client settings to receive
+messages through polling. Browser recordings require HTTPS (or localhost) and
+FFmpeg with libopus on the server. Built assets are included; Node.js is only
+needed to rebuild the interface. See [client setup, development and limits](webclient/README.md).
 
 ## ADMIN Actions
 
@@ -404,22 +553,28 @@ go build .
     </a>
   </td>
 <td align="center">
-    <a href="https://github.com/xenodium">
-      <img src="https://avatars.githubusercontent.com/u/8107219?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>xenodium</b></sub>
-    </a>
-  </td>
-</tr><tr>
-<td align="center">
     <a href="https://github.com/ThiagoBauken">
       <img src="https://avatars.githubusercontent.com/u/107090829?v=4" width="100px;" style="border-radius:50%;"/><br />
       <sub><b>ThiagoBauken</b></sub>
     </a>
   </td>
+</tr><tr>
 <td align="center">
-    <a href="https://github.com/ramon-victor">
-      <img src="https://avatars.githubusercontent.com/u/13617054?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>ramon-victor</b></sub>
+    <a href="https://github.com/xenodium">
+      <img src="https://avatars.githubusercontent.com/u/8107219?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>xenodium</b></sub>
+    </a>
+  </td>
+<td align="center">
+    <a href="https://github.com/marceloangelim">
+      <img src="https://avatars.githubusercontent.com/u/82295660?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>marceloangelim</b></sub>
+    </a>
+  </td>
+<td align="center">
+    <a href="https://github.com/bernardoruz">
+      <img src="https://avatars.githubusercontent.com/u/52004517?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>bernardoruz</b></sub>
     </a>
   </td>
 <td align="center">
@@ -429,15 +584,28 @@ go build .
     </a>
   </td>
 <td align="center">
+    <a href="https://github.com/ramon-victor">
+      <img src="https://avatars.githubusercontent.com/u/13617054?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>ramon-victor</b></sub>
+    </a>
+  </td>
+<td align="center">
     <a href="https://github.com/vitorsilvalima">
       <img src="https://avatars.githubusercontent.com/u/9752658?v=4" width="100px;" style="border-radius:50%;"/><br />
       <sub><b>vitorsilvalima</b></sub>
     </a>
   </td>
+</tr><tr>
 <td align="center">
     <a href="https://github.com/Piahn">
       <img src="https://avatars.githubusercontent.com/u/132025108?v=4" width="100px;" style="border-radius:50%;"/><br />
       <sub><b>Piahn</b></sub>
+    </a>
+  </td>
+<td align="center">
+    <a href="https://github.com/eliasmeireles">
+      <img src="https://avatars.githubusercontent.com/u/13203692?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>eliasmeireles</b></sub>
     </a>
   </td>
 <td align="center">
@@ -446,7 +614,6 @@ go build .
       <sub><b>netrixken</b></sub>
     </a>
   </td>
-</tr><tr>
 <td align="center">
     <a href="https://github.com/luizrgf2">
       <img src="https://avatars.githubusercontent.com/u/71092163?v=4" width="100px;" style="border-radius:50%;"/><br />
@@ -465,6 +632,7 @@ go build .
       <sub><b>devLucasMoraes</b></sub>
     </a>
   </td>
+</tr><tr>
 <td align="center">
     <a href="https://github.com/RuanAyram">
       <img src="https://avatars.githubusercontent.com/u/16547662?v=4" width="100px;" style="border-radius:50%;"/><br />
@@ -483,7 +651,6 @@ go build .
       <sub><b>Alg0rix</b></sub>
     </a>
   </td>
-</tr><tr>
 <td align="center">
     <a href="https://github.com/igortrinidad">
       <img src="https://avatars.githubusercontent.com/u/13478652?v=4" width="100px;" style="border-radius:50%;"/><br />
@@ -497,15 +664,16 @@ go build .
     </a>
   </td>
 <td align="center">
-    <a href="https://github.com/claytim">
+    <a href="https://github.com/claytonhmagalhaess">
       <img src="https://avatars.githubusercontent.com/u/47343472?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>claytim</b></sub>
+      <sub><b>claytonhmagalhaess</b></sub>
     </a>
   </td>
+</tr><tr>
 <td align="center">
-    <a href="https://github.com/eliasmeireles">
-      <img src="https://avatars.githubusercontent.com/u/13203692?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>eliasmeireles</b></sub>
+    <a href="https://github.com/gusnips">
+      <img src="https://avatars.githubusercontent.com/u/981265?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>gusnips</b></sub>
     </a>
   </td>
 <td align="center">
@@ -520,35 +688,16 @@ go build .
       <sub><b>My-con</b></sub>
     </a>
   </td>
-</tr><tr>
+<td align="center">
+    <a href="https://github.com/guna64">
+      <img src="https://avatars.githubusercontent.com/u/21063937?v=4" width="100px;" style="border-radius:50%;"/><br />
+      <sub><b>guna64</b></sub>
+    </a>
+  </td>
 <td align="center">
     <a href="https://github.com/paul-lestyo">
       <img src="https://avatars.githubusercontent.com/u/51690314?v=4" width="100px;" style="border-radius:50%;"/><br />
       <sub><b>paul-lestyo</b></sub>
-    </a>
-  </td>
-<td align="center">
-    <a href="https://github.com/luiis716">
-      <img src="https://avatars.githubusercontent.com/u/97978347?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>luiis716</b></sub>
-    </a>
-  </td>
-<td align="center">
-    <a href="https://github.com/dgattupalli696">
-      <img src="https://avatars.githubusercontent.com/u/219828309?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>dgattupalli696</b></sub>
-    </a>
-  </td>
-<td align="center">
-    <a href="https://github.com/joaosouz4dev">
-      <img src="https://avatars.githubusercontent.com/u/47183663?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>joaosouz4dev</b></sub>
-    </a>
-  </td>
-<td align="center">
-    <a href="https://github.com/gusnips">
-      <img src="https://avatars.githubusercontent.com/u/981265?v=4" width="100px;" style="border-radius:50%;"/><br />
-      <sub><b>gusnips</b></sub>
     </a>
   </td>
 </tr></table>
@@ -558,6 +707,51 @@ go build .
 ## Clients
 
 - [wuzapi TypeScript / Node Client](https://github.com/gusnips/wuzapi-node)
+
+## Chat and contact change notifications
+
+For CRM/helpdesk integrations, subscribe to `Archive`, `Pin`, `Mute`, `Star`,
+`DeleteChat`, `ClearChat`, `MarkChatAsRead`, `DeleteForMe`, `Contact`, `PushName`,
+and `BusinessName`, or use `All`. Existing `All` subscribers receive these new
+event types. Delivery uses the existing webhook, RabbitMQ, or stdio path.
+Full-sync snapshot actions are excluded; these events report incremental changes
+and do not automatically rewrite WuzAPI's local message history.
+
+`WUZAPI_IGNORE_GROUP_EVENTS=true` filters group-scoped changes. With
+`WUZAPI_SKIP_CONTACTS=true`, `PushName` and `BusinessName` are normally absent
+because the no-op contact store does not report name changes; live `Contact`
+and chat-setting events can still be delivered. See
+[chat and contact event details](API.md#chat-and-contact-change-events).
+
+## Contact data minimization
+
+By default, whatsmeow stores each linked account's address book (saved contact
+names, push names, business names and redacted phones) and per-chat settings
+(muted, pinned, archived) as WhatsApp syncs them. Set `WUZAPI_SKIP_CONTACTS=true`
+or pass `-skipcontacts` to keep that data out of the database, for example to
+follow data minimization under privacy laws such as LGPD or GDPR. Direct and
+group messaging do not depend on the saved contact list.
+
+Both supplied Docker Compose and Swarm configurations forward
+`WUZAPI_SKIP_CONTACTS` to the application container, defaulting to `false`.
+Set it in the deployment environment (or the Compose `.env` file) before
+recreating the service.
+
+With the option enabled, `GET /user/contacts` returns an empty contact map.
+Names obtained from the saved contact store are unavailable; names supplied in
+live messages can still appear in events. Rows stored before the option was
+enabled are not removed. A `history` of 0 and `-skipmedia` separately disable
+application message-history writes and automatic incoming-media downloads;
+these settings do not redact webhooks, disable external event delivery, or
+remove existing data.
+
+**Status broadcasts:** with this option enabled, sending to `status@broadcast`
+with WhatsApp privacy set to all contacts or a contact-exclusion list cannot
+resolve recipients from the discarded address book. The recipient list can
+contain only the linked account itself, so a successful send does not mean its
+contacts received the status. Keep contact storage enabled if you rely on these
+status audiences. An explicit WhatsApp status-privacy whitelist is resolved
+separately by whatsmeow.
 
 ## Pairing history sync
 
@@ -576,8 +770,16 @@ restores WhatsApp's default sync behavior. Values from 0 through 365 are accepte
 Admin user responses and `GET /session/status` expose the saved value.
 
 Sync days and `history` are separate settings: `history` is the local per-chat
-message retention count, not a number of days. The requested window is sent in
-that user's pairing payload; WhatsApp and the phone determine which messages are
+message retention count, not a number of days. A value of 0 disables local
+persistence for live, outgoing, and HistorySync messages without suppressing
+HistorySync webhooks. Positive limits apply to each chat across those sources.
+Enforcing the limit walks the whole chat, so with large limits it can slow saves
+down: `WUZAPI_HISTORY_TRIM_INTERVAL=100` runs it on every 100th saved message
+for each user and chat independently, instead of every message (default 1).
+Counters are kept in memory and reset on restart. A chat can exceed its limit
+between trims; if it stops receiving messages, the excess remains until a future
+save triggers a trim. Use the default of 1 to enforce the limit on every save.
+The requested window is sent in that user's pairing payload; WhatsApp and the phone determine which messages are
 available. Incoming batches use the existing `HistorySync` processing and webhooks.
 Zero sync days does not suppress WhatsApp's normal history events.
 
@@ -662,5 +864,31 @@ use the protocol message's `timestampMS` in `datajson` to order successive edits
 available, since database timestamps record insertion time, including HistorySync.
 A limited response can include an edit without the original message.
 
+### Message send time
+
+Each `/chat/history` row has two times. `timestamp` is when WuzAPI stored the row, so
+every message from a HistorySync gets the sync time. `sent_at` is when the message was
+sent, as reported by WhatsApp: the message's own timestamp for live and HistorySync
+messages, and the server timestamp of the send response for messages sent through the
+API. It is omitted when unknown, including for rows stored before the field existed.
+Results are still ordered by `timestamp`.
+
+PostgreSQL stores `sent_at` as `TIMESTAMPTZ` to preserve the instant across time
+zones. The upgrade treats existing timezone-less values as UTC, preserving their
+previous API interpretation. Values written by older versions running outside UTC
+may already be shifted; the discarded offset cannot be recovered automatically.
+
 Previously imported `unknown` edits are repaired when redelivered. This does not
 backfill existing history or recover events that WhatsApp does not redeliver.
+
+### Recovering an instance with ambiguous device ownership
+
+If deleting an instance fails because several stored WhatsApp devices match the account, the admin dashboard offers **Delete and preserve devices** after the normal deletion confirmation. The second confirmation explains that the instance, message history and files will be removed, while all WhatsApp credentials remain stored and devices stay linked to the phone. Canceling leaves the instance in place; other deletion errors do not offer this recovery action.
+
+Administrators can also call `DELETE /admin/users/{id}/preserve-devices` with the admin `Authorization` header, or use stdio:
+
+```json
+{"jsonrpc":"2.0","id":"recovery-1","method":"admin.users.delete.preserve_devices","params":{"userId":"INSTANCE_ID","adminToken":"ADMIN_TOKEN"}}
+```
+
+This recovery stops the instance without remote logout and preserves every stored device, without choosing among candidates. It requires no manual database edits. To use the number again, create a new instance and pair it again so exact device ownership is recorded. Cleanup of orphaned WhatsApp credentials is separate. See [deletion API and recovery responses](API.md#delete-user) for details and failure behavior.
